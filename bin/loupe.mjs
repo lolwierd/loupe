@@ -224,8 +224,8 @@ async function cmdService(op) {
     fs.mkdirSync(path.dirname(PLIST), { recursive: true });
     fs.mkdirSync(path.dirname(LOG), { recursive: true });
     lc('bootout', `${dom}/${LABEL}`);
-    // A daemon started by hand holds the ports: stop it so the service can take them.
-    try { const pids = execFileSync('lsof', ['-tiTCP:' + PORT, '-sTCP:LISTEN']).toString().trim().split('\n').filter(Boolean); for (const pid of pids) process.kill(Number(pid)); } catch { /* none */ }
+    const { stopListener } = await import('../src/listener.mjs');
+    stopListener(PORT, path.join(ROOT, 'bin/loupe.mjs'));
     fs.writeFileSync(PLIST, plist());
     if (!lc('bootstrap', dom, PLIST)) throw new Error(`launchctl bootstrap failed; try: launchctl bootstrap ${dom} ${PLIST}`);
     for (let i = 0; i < 40; i++) { await new Promise((r) => setTimeout(r, 250)); const s = await up(); if (s) return console.log(`${green('●')} loupe is running at ${bold(s.display)}, and starts at login ${dim(`(${PLIST})`)}`); }
