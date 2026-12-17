@@ -45,7 +45,8 @@ export const S = {
   readFrac: new Map(), // how far down each file you have scrolled, 0..1 (the strip dithers by it)
   unreadAns: new Set(), // questions whose answer arrived and you have not opened yet
   view: null,
-  opening: null,      // the record of a change that is not ready yet (a pull request's size while it is fetched)
+  landing: null,      // the file a jump is gliding to: the reader's file until it lands (nav.js)
+  opening: null,     // the record of a change that is not ready yet (a pull request's size while it is fetched)
 };
 
 export const fileOf = (p) => S.byPath.get(p);

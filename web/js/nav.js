@@ -124,7 +124,7 @@ export async function goLoc(loc, origin, restore, { remembered = false, back = n
   try { await loadFile(p); } catch (e) { if (current()) toast(e.message, { fail: true }); return; }
   if (!current() || cardEl(p) !== card) return;
   hooks.setCurrent?.(p);
-  if (!loc.line) { card.scrollIntoView({ block: 'start', behavior: reducedMotion() ? 'auto' : 'smooth' }); return; }
+  if (!loc.line) return glideTo(p, card);
   const side = loc.side === 'old' ? 'old' : 'new';
   let rows = S.rows.get(p);
   if (findRow(rows, { side, line: loc.line }) < 0 && side === 'new') { if (await revealAround(p, loc.line)) renderBody(p); rows = S.rows.get(p); }
@@ -140,6 +140,23 @@ export async function goLoc(loc, origin, restore, { remembered = false, back = n
   for (let line = loc.line, last = Math.max(loc.line, loc.end || loc.line); line <= last && lines.length < 400; line++) lines.push(line);
   flashLines(p, side, lines);
 }
+
+// To a file's top, or to its section's heading when it opens one (the guide's why stays in view). A glide only over a
+// short way: a long one passes cards that load their bodies as it goes, so the file moves under it and it lands short,
+// then snaps. While it glides the file stays the one you are reading (S.landing): the files it passes do not open their
+// sections in the guide's contents one by one. It ends at the scroll's end, or at a wheel or key of yours.
+function glideTo(p, card) {
+  const head = card.previousElementSibling?.classList.contains('gsec') ? card.previousElementSibling : card;
+  const c = $('#center'), dist = Math.abs(head.getBoundingClientRect().top - c.getBoundingClientRect().top);
+  const glide = !reducedMotion() && dist < c.clientHeight * 1.5;
+  S.landing = glide ? p : null;
+  head.scrollIntoView({ block: 'start', behavior: glide ? 'smooth' : 'auto' });
+  if (glide) { clearTimeout(landT); landT = setTimeout(land, 1200); }
+}
+let landT = 0;
+function land() { clearTimeout(landT); S.landing = null; }
+document.addEventListener('scrollend', (e) => { if (e.target.id === 'center') land(); }, true);
+for (const ev of ['wheel', 'touchstart', 'keydown']) document.addEventListener(ev, () => { if (S.landing) land(); }, { capture: true, passive: true });
 
 export async function goThread(id) {
   const th = S.review.threads.find((t) => t.id === id);
@@ -202,7 +219,9 @@ document.addEventListener('keydown', (e) => {
 });
 
 // ------------------------------------------------------------------ gopls
-let tipTimer = null, tipFor = null;
+// The tip stays while the pointer is on it, so its text can be read, scrolled and selected. Leaving its word, it waits
+// 300 ms before it goes: the way down to it crosses a gap and often other words.
+let tipTimer = null, tipFor = null, tipShown = null, tipHide = 0;
 function lspTarget(e) {
   if (/^[0-9a-f]{40}$/.test(S.rangeKey) || !S.ws?.worktreeReady) return null; // gopls reads the files on disk
   const span = e.target.closest?.('.golang .tx[data-r="new"] span[data-c]');
@@ -215,18 +234,25 @@ function lspTarget(e) {
   return { path: host.dataset.p, line: Number(tx.dataset.l), col, span };
 }
 const lspQ = (op, t) => api(`/api/w/${S.id}/lsp/${op}?path=${encodeURIComponent(t.path)}&line=${t.line}&col=${t.col}`);
-export function hideTip() { $('#tip')?.remove(); }
+const keepTip = () => { clearTimeout(tipHide); tipHide = 0; };
+const hideTipSoon = () => { if ($('#tip') && !tipHide) tipHide = setTimeout(hideTip, 300); };
+export function hideTip() { keepTip(); tipShown = null; $('#tip')?.remove(); }
 document.addEventListener('mousemove', (e) => {
   document.body.classList.toggle('cmd', e.metaKey);
   if (S.dragging) return;
+  // on the tip: it stays, and a word crossed on the way there does not get a tip of its own
+  if (e.target.closest?.('#tip')) { keepTip(); clearTimeout(tipTimer); tipFor = tipShown; return; }
   const t = lspTarget(e);
-  if (!t) { if (!e.target.closest?.('#tip')) { clearTimeout(tipTimer); tipFor = null; hideTip(); } return; }
+  if (!t) { clearTimeout(tipTimer); tipFor = null; hideTipSoon(); return; }
+  if (t.span === tipShown) { keepTip(); clearTimeout(tipTimer); tipFor = t.span; return; }
   if (tipFor === t.span) return;
-  tipFor = t.span; clearTimeout(tipTimer); hideTip();
+  tipFor = t.span; clearTimeout(tipTimer); hideTipSoon();
   tipTimer = setTimeout(async () => {
     try {
       const r = await lspQ('hover', t);
       if (tipFor !== t.span || !r.markdown) return;
+      hideTip();
+      tipShown = t.span;
       const tip = h(`<div class="tip" id="tip"><div class="md">${md(r.markdown, { links: false })}</div><div class="foot"><kbd>⌘</kbd> click for the definition · <kbd>⇧</kbd><kbd>⌘</kbd> click for references</div></div>`);
       document.body.append(tip);
       const rect = t.span.getBoundingClientRect();

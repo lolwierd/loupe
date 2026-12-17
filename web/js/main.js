@@ -496,7 +496,8 @@ function spyNow() {
   }
   const el = cards[lo - 1];
   const cur = el?.classList.contains('gsec') ? cards[lo] : el;
-  const p = cur?.dataset.p || orderedFiles()[0]?.f.path || null;
+  // a jump still gliding (nav.js) keeps the file it goes to: the ones it passes are not being read
+  const p = S.landing || cur?.dataset.p || orderedFiles()[0]?.f.path || null;
   // How far into each open file the bottom of the screen has reached: the strip shows it as a dither.
   let moved = false;
   let start = lo - 1;
