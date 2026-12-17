@@ -108,3 +108,11 @@ test('a chat edits only in a local checkout, and a linked one only when its own 
   assert.equal(editRoot(local, { kind: 'chat', linked: { cwd: root } }), fs.realpathSync.native(root));
   for (const cwd of [other, path.join(root, 'gone'), null, undefined]) assert.equal(editRoot(local, { kind: 'chat', linked: { cwd } }), null, String(cwd));
 });
+
+test('the running installation and checkouts containing it stay read-only', () => {
+  const alias = path.join(process.env.LOUPE_HOME, 'alias');
+  fs.symlinkSync(import.meta.dirname, alias);
+  for (const root of [alias, path.dirname(import.meta.dirname), path.resolve(import.meta.dirname, '../..'), '/']) {
+    assert.equal(editRoot({ root, rec: { kind: 'local' } }, { kind: 'chat' }), null);
+  }
+});

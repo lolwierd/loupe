@@ -14,7 +14,7 @@ import { execFile } from 'node:child_process';
 import { query, createSdkMcpServer, tool, listSessions } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
 import * as codex from './codex.mjs';
-import { BIN, GO_ROOTS, GO_CACHE, MODELS, EFFORTS, DEFAULTS, STATE_DIR, PORT, HOME as HOME_DIR, modelKind, codexDefault, currentModel } from './config.mjs';
+import { ROOT, BIN, GO_ROOTS, GO_CACHE, MODELS, EFFORTS, DEFAULTS, STATE_DIR, PORT, HOME as HOME_DIR, modelKind, codexDefault, currentModel } from './config.mjs';
 import { registry, contentKey, totalsOf, settings } from './workspaces.mjs';
 import { git, uid } from './util.mjs';
 import { WORKTREE, changedFiles, fileHunks, readWorktree } from './git.mjs';
@@ -79,10 +79,13 @@ function runGit(cwd, args) {
 // it moves, with no way to ship from it, so a chat there stays read-only; so does a linked session whose own folder is
 // not this checkout. The root is the checkout's real path, or null.
 const real = (p) => { try { return fs.realpathSync.native(p); } catch { return null; } }; // the case as on disk
+// The supervisor reloads this code outside the chat sandbox. A separate development clone is fine.
+const installation = fs.realpathSync.native(ROOT);
+const overlapsInstallation = (p) => p === installation || p.startsWith(installation + path.sep) || installation.startsWith(path.join(p, path.sep));
 export function editRoot(ws, conv) {
   if (conv.kind !== 'chat' || ws.rec.kind !== 'local' || !ws.root) return null;
   const root = real(ws.root);
-  if (!root) return null;
+  if (!root || overlapsInstallation(root)) return null;
   // a linked session's own folder must be there and be this checkout: one that moved, or none given, only answers
   if (conv.linked && real(conv.linked.cwd || '') !== root) return null;
   return root;
@@ -100,7 +103,7 @@ async function sandboxFor(root) {
     enabled: true, failIfUnavailable: true, autoAllowBashIfSandboxed: true, allowUnsandboxedCommands: false,
     ...(envVars.length ? { credentials: { envVars } } : {}),
     network: { allowedDomains: [], allowLocalBinding: true }, // tests may listen on localhost; nothing goes out
-    filesystem: { allowWrite: [common, GO_CACHE].filter((p) => p && !(p === root || p.startsWith(root + path.sep))), denyRead: secrets },
+    filesystem: { allowWrite: [common, GO_CACHE].map((p) => p && real(p)).filter((p) => p && !overlapsInstallation(p) && !(p === root || p.startsWith(root + path.sep))), denyRead: secrets },
   };
 }
 
