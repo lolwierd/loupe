@@ -197,28 +197,35 @@ export async function changedFiles(root, range) {
 
 export const lineCount = (text) => (text ? text.split('\n').length - (text.endsWith('\n') ? 1 : 0) : 0);
 
-export function readWorktree(root, p) {
-  return readWorktreeBytes(root, p)?.toString('utf8') ?? null;
+const MAX_BLOB = 8 * 1024 * 1024;
+export function readWorktree(root, p, prefix) {
+  return readWorktreeBytes(root, p, prefix)?.toString('utf8') ?? null;
 }
 
 function hashBlob(bytes, format) {
   return crypto.createHash(format).update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
 }
 
-function readWorktreeBytes(root, p) {
+function readWorktreeBytes(root, p, prefix) {
   if (!safeRel(p)) return null;
   const abs = path.join(root, p);
   try {
     const real = fs.realpathSync(abs);
     if (!real.startsWith(fs.realpathSync(root) + path.sep)) return null; // a symlink out of the repository
-    const st = fs.statSync(real);
-    if (!st.isFile() || st.size > 8 * 1024 * 1024) return null;
-    return fs.readFileSync(real);
+    const fd = fs.openSync(real, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    try {
+      const st = fs.fstatSync(fd);
+      if (!st.isFile() || (!prefix && st.size > MAX_BLOB)) return null;
+      const buf = Buffer.alloc(Math.min(st.size, prefix || MAX_BLOB));
+      const n = fs.readSync(fd, buf, 0, buf.length, 0);
+      return buf.subarray(0, n);
+    } finally { fs.closeSync(fd); }
   } catch { return null; }
 }
 
 // File contents, by blob id when known (content-addressed, so the cache never goes stale), else by revision.
-const blobCache = new Lru(1500);
+const blobCache = new Lru(1500, 64 * 1024 * 1024, (text) => text.length * 2);
+let reading = Promise.resolve();
 const blobBatches = new Map();
 const activeBlobs = new Map();
 function readBlob(root, oid, nearby) {
@@ -233,7 +240,8 @@ function readBlob(root, oid, nearby) {
       setImmediate(() => {
         blobBatches.delete(root);
         for (let entries = [...batch], i = 0; i < entries.length; i += 32) {
-          readBlobBatch(root, entries.slice(i, i + 32), active);
+          const batch = entries.slice(i, i + 32);
+          reading = reading.then(() => readBlobBatch(root, batch, active));
         }
       });
     }
@@ -246,23 +254,39 @@ function readBlob(root, oid, nearby) {
 }
 
 async function readBlobBatch(root, entries, active) {
-  const data = await git(root, ['cat-file', '--batch'], {
-    input: entries.map(([oid]) => oid + '\n').join(''), encoding: 'buffer', maxBuffer: 32 * 1024 * 1024,
-  }).catch(() => null);
-  let pos = 0;
-  for (const [oid, readers] of entries) {
+  const input = entries.map(([id]) => id + '\n').join('');
+  const info = await git(root, ['cat-file', '--batch-check'], { input, maxBuffer: 8192 }).catch(() => '');
+  const sizes = new Map();
+  for (const line of info.trim().split('\n')) {
+    const [id, type, size] = line.split(' ');
+    if (type === 'blob' && Number(size) <= MAX_BLOB) sizes.set(id, Number(size));
+  }
+  // Even a batch of entirely legal blobs may be too large. Read it in bounded pieces.
+  let data, pos = 0, until = 0;
+  for (const [i, [oid, readers]] of entries.entries()) {
     let text = null;
-    if (data) {
-      const end = data.indexOf(10, pos);
-      const [, type, size] = data.toString('ascii', pos, end).split(' ');
-      pos = end + 1;
-      if (size !== undefined) {
-        const next = pos + Number(size);
-        if (type === 'blob') text = data.toString('utf8', pos, next);
-        pos = next + 1;
+    if (sizes.has(oid)) {
+      if (i >= until) {
+        let bytes = 0, input = '';
+        for (until = i; until < entries.length; until++) {
+          const [id] = entries[until];
+          if (!sizes.has(id)) continue;
+          bytes += sizes.get(id) + 100;
+          if (bytes > 32 * 1024 * 1024) break;
+          input += id + '\n';
+        }
+        data = await git(root, ['cat-file', '--batch'], { input, encoding: 'buffer', maxBuffer: 32 * 1024 * 1024 }).catch(() => null);
+        pos = 0;
       }
-    } else if (readers.length) {
-      text = await git(root, ['cat-file', 'blob', oid]).catch(() => null);
+      if (data) {
+        const end = data.indexOf(10, pos);
+        if (end < 0 || data.toString('ascii', pos, end) !== `${oid} blob ${sizes.get(oid)}`) data = null;
+        else {
+          pos = end + 1;
+          text = data.toString('utf8', pos, pos + sizes.get(oid));
+          pos += sizes.get(oid) + 1;
+        }
+      }
     }
     if (text !== null) blobCache.set(oid, text);
     active.delete(oid);
@@ -274,7 +298,8 @@ async function readBlobBatch(root, entries, active) {
 export async function readAt(root, rev, p, blob, nearby) {
   if (rev === WORKTREE) return readWorktree(root, p);
   if (blob) return blobCache.get(blob) ?? readBlob(root, blob, nearby);
-  return git(root, ['show', `${rev}:${p}`]).catch(() => null);
+  const oid = (await git(root, ['rev-parse', '--verify', '--end-of-options', `${rev}:${p}`], { maxBuffer: 256 }).catch(() => '')).trim();
+  return oid ? blobCache.get(oid) ?? readBlob(root, oid) : null;
 }
 
 // A range-wide patch saves a process for every ordinary file. Keep Git's per-path logic for renames,
@@ -303,6 +328,7 @@ export async function rangePatches(root, range, files) {
 
 // One file's unified diff, as hunks of typed lines with old and new numbers.
 export async function fileHunks(root, range, f, { verifyBlobs = false } = {}) {
+  if (f.binary) return [];
   if (f.untracked) {
     const bytes = readWorktreeBytes(root, f.path);
     if (!bytes || !f.blob || hashBlob(bytes, f.blob.length === 64 ? 'sha256' : 'sha1') !== f.blob) return [];
@@ -314,7 +340,7 @@ export async function fileHunks(root, range, f, { verifyBlobs = false } = {}) {
   const ends = range.new === WORKTREE ? [range.old] : [range.old, range.new];
   const paths = f.oldPath ? [f.oldPath, f.path] : [f.path];
   const out = await git(root, ['diff', '--no-color', '--no-ext-diff',
-    ...(verifyBlobs ? ['--full-index', '--no-textconv'] : []), '-M', '-U3', ...ends, '--', ...paths]);
+    ...(verifyBlobs ? ['--full-index', '--no-textconv'] : []), '-M', '-U3', ...ends, '--', ...paths], { maxBuffer: 12 * 1024 * 1024 });
   if (verifyBlobs) {
     // The patch's index line identifies the bytes Git diffed, even if a watcher has yet to see an edit.
     const patches = out.split(/^diff --git /m);

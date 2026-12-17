@@ -5,7 +5,7 @@
 import { BIN } from './config.mjs';
 import { run as exec, uid } from './util.mjs';
 import * as GH from './github.mjs';
-import { readAt, WORKTREE, changedFiles } from './git.mjs';
+import { readAt, readWorktree, WORKTREE, changedFiles } from './git.mjs';
 import { git as gitRun } from './util.mjs';
 import { contentKey } from './workspaces.mjs';
 import fsShip from 'node:fs';
@@ -344,7 +344,8 @@ export async function shipState(ws) {
   } else if (head && ws.meta?.base) ahead = Number((await g(ws, ['rev-list', '--count', `${ws.meta.base}..${head}`]).catch(() => '0')).trim()) || 0;
   let template = '';
   for (const f of ['.github/pull_request_template.md', '.github/PULL_REQUEST_TEMPLATE.md', 'docs/pull_request_template.md', 'pull_request_template.md']) {
-    try { template = fsShip.readFileSync(pathShip.join(ws.rec.root, f), 'utf8').slice(0, 6000); break; } catch { /* next */ }
+    const text = readWorktree(ws.rec.root, f, 24000);
+    if (text !== null) { template = text.slice(0, 6000); break; }
   }
   const pr = ws.github?.pr && ws.github.pr.headRefName === branch ? ws.github.pr : null;
   const base = /^refs\/(?:heads\/|remotes\/[^/]+\/)(.+)$/.exec(baseRef.trim())?.[1] || '';

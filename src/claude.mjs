@@ -640,7 +640,7 @@ async function diffText(ws, files, budget = 180000, prepared) {
   let out = '', left = [];
   for (const f of pick) {
     if (out.length > budget) { left.push(f); continue; }
-    const d = prepared ? prepared.get(f.path) : await ws.hunks('all', f.path).catch(() => null);
+    const d = f.binary ? null : prepared ? prepared.get(f.path) : await ws.hunks('all', f.path).catch(() => null);
     if (!d || f.binary) { out += `\n### ${f.path} (${f.binary ? 'binary' : 'no text diff'})\n`; continue; }
     let body = `\n### ${f.status} ${f.oldPath ? f.oldPath + ' -> ' : ''}${f.path} (+${f.added} -${f.deleted}${f.untracked ? ', untracked' : ''})\n`;
     for (const h of d.hunks) {

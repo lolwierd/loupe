@@ -51,9 +51,17 @@ export class JsonFile {
 
 // A small least-recently-used map, so caches of diffs, files and tokens stay bounded.
 export class Lru extends Map {
-  constructor(max) { super(); this.max = max; }
+  constructor(max, budget = Infinity, weight = () => 0) {
+    super(); this.max = max; this.budget = budget; this.weight = weight; this.bytes = 0;
+  }
   get(k) { if (!super.has(k)) return undefined; const v = super.get(k); super.delete(k); super.set(k, v); return v; }
-  set(k, v) { super.delete(k); super.set(k, v); while (this.size > this.max) super.delete(this.keys().next().value); return this; }
+  delete(k) { if (this.has(k)) this.bytes -= this.weight(super.get(k)); return super.delete(k); }
+  clear() { this.bytes = 0; super.clear(); }
+  set(k, v) {
+    this.delete(k); super.set(k, v); this.bytes += this.weight(v);
+    while (this.size > this.max || this.bytes > this.budget) this.delete(this.keys().next().value);
+    return this;
+  }
 }
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));

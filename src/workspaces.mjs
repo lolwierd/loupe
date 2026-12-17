@@ -285,7 +285,7 @@ export class Workspace {
     this.meta = null;
     this.clients = new Set();
     this.cache = new Lru(64);        // scope key -> files
-    this.hunkCache = new Lru(800);   // range key + path -> hunks
+    this.hunkCache = new Lru(800, 64 * 1024 * 1024, (entry) => entry.bytes);
     this.patchCache = new Lru(2);    // scope key -> pending range-wide patch
     this.version = 0;                // invalidates worktree ranges on every local sync
     // A PR read on an earlier run is "idle" until a page asks for it; one never read is "preparing".
@@ -817,7 +817,9 @@ export class Workspace {
     const f = files.find((file) => file.path === p);
     if (!f) return null;
     const key = `${r.old}:${r.new}:${r.new === WORKTREE ? r.version : ''}:${fileNoteKey(f)}`;
-    let hunks = f.untracked ? null : this.hunkCache.get(key);
+    const hit = !f.untracked && this.hunkCache.get(key);
+    if (hit) return hit.value;
+    let hunks;
     if (!hunks && files.length >= 32 && !f.untracked && !f.oldPath && !f.binary) {
       let pending = this.patchCache.get(scopeKey);
       if (!pending) {
@@ -827,9 +829,14 @@ export class Workspace {
       hunks = (await pending)?.get(p);
     }
     hunks ??= await fileHunks(this.gitDir, r, f);
-    if (!f.untracked) this.hunkCache.set(key, hunks);
-    const text = f.status === 'D' ? null : await readAt(this.gitDir, r.new, p, f.blob);
-    return { path: p, oldPath: f.oldPath, status: f.status, hunks, newLen: lineCount(text) };
+    const text = f.binary || f.status === 'D' ? null : await readAt(this.gitDir, r.new, p, f.blob);
+    const value = { path: p, oldPath: f.oldPath, status: f.status, hunks, newLen: lineCount(text) };
+    if (!f.untracked) {
+      let bytes = 0;
+      for (const h of hunks) for (const line of h.lines) bytes += 64 + line.s.length * 2;
+      this.hunkCache.set(key, { value, bytes });
+    }
+    return value;
   }
   // Text of a file at one side of the scope. The new side of a local workspace is the working tree.
   async text(scope, side, p) {

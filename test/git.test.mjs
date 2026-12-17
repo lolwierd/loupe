@@ -181,3 +181,32 @@ test('code lines: a changed line counts when it holds a letter or a digit, not w
   const committed = await changedFiles(dir, { old: from, new: run('rev-parse', 'HEAD').trim() });
   assert.deepEqual(committed.map((f) => [f.path, f.codeLines]), [['a.js', 3], ['gone.js', 1], ['new.md', 2], ['with space.js', 1]]);
 });
+
+test('ship reads only a bounded template in the checkout', async () => {
+  const { shipState } = await import('../src/actions.mjs');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'template-'));
+  const ws = { rec: { root, kind: 'local' } };
+  const outside = process.env.LOUPE_HOME;
+  fs.writeFileSync(path.join(outside, 'pull_request_template.md'), 'private');
+  fs.symlinkSync(outside, path.join(root, '.github'));
+  fs.symlinkSync(path.join(outside, 'pull_request_template.md'), path.join(root, 'pull_request_template.md'));
+  assert.equal((await shipState(ws)).template, '');
+  fs.mkdirSync(path.join(root, 'docs'));
+  fs.writeFileSync(path.join(root, 'docs/pull_request_template.md'), '漢'.repeat(10000));
+  assert.equal((await shipState(ws)).template, '漢'.repeat(6000));
+});
+
+test('oversized blobs are skipped without losing smaller neighbors and caches obey byte limits', async () => {
+  w('large', Buffer.alloc(9 * 1024 * 1024));
+  const large = g('hash-object', '-w', 'large').trim();
+  const small = g('rev-parse', 'HEAD:a.go').trim();
+  assert.equal(await readAt(repo, base, 'large', large, [small]), null);
+  assert.equal(await readAt(repo, 'HEAD', 'a.go'), g('show', 'HEAD:a.go'));
+  const { Lru } = await import('../src/util.mjs');
+  const cache = new Lru(10, 4, (s) => s.length);
+  cache.set('a', 'abc').set('b', 'b');
+  cache.get('a'); cache.set('c', 'c');
+  assert.deepEqual([...cache.keys()], ['a', 'c']);
+  cache.set('c', '12345');
+  assert.equal(cache.bytes, 0);
+});
