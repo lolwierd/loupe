@@ -107,7 +107,7 @@ function strictSchema(schema) {
 export async function structured(ws, run, prompt, schema, signal) {
   const started = Date.now();
   const outputSchema = strictSchema(schema);
-  const { finalResponse, usage } = await openThread(ws.root || ws.gitDir, run).run(prompt, { outputSchema, signal });
+  const { finalResponse, usage } = await openThread(ws.root, run).run(prompt, { outputSchema, signal });
   signal.throwIfAborted();
   if (!usage) throw new Error('Codex stream ended before the turn completed');
   let out;

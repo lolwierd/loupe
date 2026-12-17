@@ -304,6 +304,7 @@ function loupeServer(ws, conv = null, { guide = null, abort = null, threads = tr
 }
 
 function baseOptions(ws, { model, effort, roots, abort, append, resume, fork, cwd, write = null, sandbox = null, conv = null, guide = null }) {
+  if (!roots[0]) throw new Error('the worktree is not ready');
   const judge = guardFor(roots, write);
   const preToolUse = async (input) => {
     const problem = judge(input.tool_name, input.tool_input);
@@ -654,6 +655,15 @@ async function diffText(ws, files, budget = 180000, prepared) {
   return out;
 }
 
+// The clone may be somebody's unrelated checkout. Wait for the detached tree and pin the head
+// across preparation, so a refresh cannot pair one PR diff with another checkout.
+async function analysisRoot(ws, head) {
+  if (ws.rec?.kind !== 'pr') return ws.root;
+  if (!ws.root || !await ws.worktreeAtHead()) await ws.ensureWorktree();
+  if (!ws.root || !await ws.worktreeAtHead() || ws.meta.headFull !== head) throw new Error('the PR worktree changed while preparing the review: try again');
+  return ws.root;
+}
+
 const briefRuns = new Map(); // ws id -> promise
 export function brief(ws, { model, effort } = {}) {
   if (briefRuns.has(ws.id)) return briefRuns.get(ws.id);
@@ -664,6 +674,8 @@ export function brief(ws, { model, effort } = {}) {
     ws.emit('brief', { ...ws.review.data.brief, edits: guideEdits(ws.review.data), drops: drops(ws.review.data.brief) });
     const abort = new AbortController();
     try {
+      const head = ws.meta?.headFull;
+      await analysisRoot(ws, head);
       const files = await ws.files('all');
       const key = contentKey(files);
       const m = ws.meta;
@@ -700,12 +712,13 @@ The guide must account for every one of these paths, each in exactly one section
 ${files.map((f) => f.path).join('\n')}`;
       const run = { model: pickModel(model, DEFAULTS.briefModel), effort: pickEffort(effort, DEFAULTS.briefEffort) };
       const append = 'You write review maps: what a change does, the system around it, diagrams of it, and how to review it. Exact, plain, short. Read the code around the change before you write. Answer only through the structured output.';
+      await analysisRoot(ws, head);
       let out = null, cost = 0, ms = 0;
       if (modelKind(run.model) === 'codex') {
         // Codex reads around the change with its own read-only commands; it reports neither steps nor cost
         ({ out, ms } = await codex.structured(ws, run, append + '\n\n' + text, BRIEF_SCHEMA, abort.signal));
       } else {
-        const options = baseOptions(ws, { ...run, roots: [ws.root || ws.gitDir], abort, append });
+        const options = baseOptions(ws, { ...run, roots: [ws.root], abort, append });
         // the same read-only tools a question gets (Read, Grep, Glob, a fixed-argv git): reading around the change is the point
         Object.assign(options, { maxTurns: 40, persistSession: false, includePartialMessages: false, outputFormat: { type: 'json_schema', schema: BRIEF_SCHEMA } });
         let said = 0;
@@ -788,7 +801,7 @@ export function writeScene(ws, plan, { model, effort } = {}) {
         if (modelKind(run.model) === 'codex') { // tokens, not dollars: what Codex costs depends on its plan
           try { const r = await codex.structured(ws, { ...run, effort }, SCENE_APPEND + '\n\n' + prompt, schema, halt.signal); costs.push({ tokens: r.usage || null }); return r.out; } catch (e) { if (e.usage) costs.push({ tokens: e.usage }); throw e; }
         }
-        const options = baseOptions(ws, { ...run, effort, roots: [ws.root || ws.gitDir, ...more], abort: halt, append: SCENE_APPEND });
+        const options = baseOptions(ws, { ...run, effort, roots: [ws.root, ...more], abort: halt, append: SCENE_APPEND });
         Object.assign(options, { maxTurns: turns, persistSession: false, includePartialMessages: false, outputFormat: { type: 'json_schema', schema } });
         options.mcpServers = { loupe: loupeServer(ws, null, { guide: false, threads: false }) }; // the code is what it draws from
         let said = 0, out = null;
@@ -966,7 +979,7 @@ export function normalizeNotes(out, files) {
 }
 
 async function notesLayout(ws) {
-  const list = await git(ws.root || ws.gitDir, ['ls-files', '-z']).catch(() => '');
+  const list = await git(ws.root, ['ls-files', '-z']).catch(() => '');
   const folders = new Map();
   for (const file of new Set(list.split('\0').filter(Boolean))) {
     const parts = file.split('/');
@@ -983,7 +996,7 @@ async function requestNotes(ws, run, abort, prompt, schema) {
   if (modelKind(run.model) === 'codex') {
     return { cost: 0, ...await codex.structured(ws, run, `${NOTES_APPEND}\n\n${TELLS}\n\n${prompt}`, schema, abort.signal) };
   }
-  const options = baseOptions(ws, { ...run, roots: [ws.root || ws.gitDir], abort, append: `${NOTES_APPEND}\n\n${TELLS}` });
+  const options = baseOptions(ws, { ...run, roots: [ws.root], abort, append: `${NOTES_APPEND}\n\n${TELLS}` });
   Object.assign(options, { maxTurns: 8, persistSession: false, includePartialMessages: false, outputFormat: { type: 'json_schema', schema } });
   for await (const msg of query({ prompt, options })) {
     if (msg.type !== 'result') continue;
@@ -1017,7 +1030,10 @@ function noteFailure(ws, key, failed) {
 }
 
 async function notesPlan(ws, { again, expectedKey }) {
-  const files = await ws.files('all', { fresh: true });
+  const head = ws.meta.headFull;
+  await analysisRoot(ws, head);
+  const range = ws.captureRange('all');
+  const files = await ws.files(range, { fresh: true });
   const key = contentKey(files);
   if (expectedKey !== undefined) {
     if (!settings().autoNotes || expectedKey !== key) return { started: false };
@@ -1026,7 +1042,7 @@ async function notesPlan(ws, { again, expectedKey }) {
     if (failure && failure.retryAt > Date.now()) return { started: false, retryAt: failure.retryAt };
   }
   const previous = ws.review.data.notes;
-  return { key, previous, targets: filesNeedingNotes(files, currentNotes(previous), again) };
+  return { key, previous, head, range, files, targets: filesNeedingNotes(files, currentNotes(previous), again) };
 }
 
 export async function notes(ws, { model, effort, again = false, expectedKey } = {}, request = requestNotes) {
@@ -1052,7 +1068,7 @@ export async function notes(ws, { model, effort, again = false, expectedKey } = 
   const slot = { model: run.model, queued: null };
   notesRuns.set(ws.id, slot);
   async function drain() {
-    await runNotes(ws, run, plan.key, targets, previous, request);
+    await runNotes(ws, run, plan, targets, previous, request);
     while (slot.queued) {
       const queued = slot.queued;
       const next = await notesPlan(ws, queued.options);
@@ -1060,7 +1076,7 @@ export async function notes(ws, { model, effort, again = false, expectedKey } = 
       slot.queued = null;
       if (next.targets?.length) {
         slot.model = queued.run.model;
-        await runNotes(ws, queued.run, next.key, next.targets, next.previous, queued.request);
+        await runNotes(ws, queued.run, next, next.targets, next.previous, queued.request);
       }
     }
   }
@@ -1068,7 +1084,9 @@ export async function notes(ws, { model, effort, again = false, expectedKey } = 
   return { started: true };
 }
 
-async function runNotes(ws, run, key, targets, previous, request) {
+async function runNotes(ws, run, plan, targets, previous, request) {
+  const { key, range, head } = plan;
+  const snapshot = new Map(plan.files.map((f) => [f.path, f]));
   const state = ws.review.data.notes = {
     at: Date.now(), ...run, cost: 0, ms: 0, files: { ...previous?.files }, pending: true, error: null,
   };
@@ -1078,6 +1096,7 @@ async function runNotes(ws, run, key, targets, previous, request) {
   async function work() {
     const m = ws.meta;
     const change = m.pr ? `Pull request #${m.pr.number}: ${m.pr.title}\nBy ${m.pr.author}, ${m.pr.headRefName} into ${m.pr.baseRefName}.\n\nDescription:\n${(m.pr.body || '(none)').slice(0, 1500)}\n` : `Local branch ${m.branch} (base ${m.base})${m.dirty ? `, with ${m.dirty} files of uncommitted work` : ''}.\n`;
+    await analysisRoot(ws, head);
     const layout = await notesLayout(ws);
     let next = 0;
     async function worker() {
@@ -1085,8 +1104,7 @@ async function runNotes(ws, run, key, targets, previous, request) {
         const batch = targets.slice(next, next + 40);
         next += 40;
         try {
-          const range = ws.range('all');
-          const snapshot = new Map((await changedFiles(ws.gitDir, range)).map((f) => [f.path, f]));
+          if (ws.meta.headFull !== head || ws.review.retired) return;
           const prepared = new Map();
           const files = [];
           for (const target of batch) {
@@ -1100,9 +1118,16 @@ async function runNotes(ws, run, key, targets, previous, request) {
           }
           if (!files.length) continue;
           const prompt = notesPrompt(change, layout, files, await diffText(ws, files, 60000, prepared), { all: [...snapshot.values()].filter((f) => f.kind !== 'generated'), brief: briefContext(ws) });
+          await analysisRoot(ws, head);
+          if (ws.meta.headFull !== head || ws.review.retired) return;
           const result = await request(ws, run, abort, prompt, notesSchema(files));
           if (abort.signal.aborted) return;
-          const current = new Map((await ws.files('all', { fresh: true })).map((f) => [f.path, fileNoteKey(f)]));
+          const paths = files.flatMap((f) => f.oldPath ? [f.oldPath, f.path] : [f.path]);
+          // A local edit can beat its watcher. Check just the prompted paths, including both ends of a rename.
+          if (ws.meta.headFull !== head || ws.review.retired) return;
+          const now = ws.version !== range.version ? await ws.files('all')
+            : range.new === WORKTREE ? await changedFiles(ws.gitDir, range, paths) : files;
+          const current = new Map(now.map((f) => [f.path, fileNoteKey(f)]));
           if (abort.signal.aborted) return;
           const unchanged = files.filter((f) => current.get(f.path) === fileNoteKey(f));
           state.files = { ...state.files, ...normalizeNotes(result.out, unchanged) };
@@ -1238,7 +1263,7 @@ ${diff}`;
     const { out } = await codex.structured(ws, run, append + '\n\n' + prompt, DRAFT_SCHEMA[what], abort.signal);
     return out;
   }
-  const options = baseOptions(ws, { ...run, roots: [ws.root || ws.gitDir], abort, append });
+  const options = baseOptions(ws, { ...run, roots: [ws.root], abort, append });
   Object.assign(options, { tools: [], mcpServers: {}, maxTurns: 3, persistSession: false, includePartialMessages: false, outputFormat: { type: 'json_schema', schema: DRAFT_SCHEMA[what] } });
   for await (const m of query({ prompt, options })) if (m.type === 'result') { if (m.structured_output) return m.structured_output; throw new Error(m.subtype.replace(/_/g, ' ')); }
   throw new Error('no draft came back');

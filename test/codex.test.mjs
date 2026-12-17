@@ -258,19 +258,9 @@ test('Codex reports a stream that exits without completing the turn', async () =
   assert.match(answer.error, /ended before the turn completed/);
 });
 
-test('Codex structured output can use the Git directory before the worktree is ready', () => {
-  const script = `
-    import { structured } from './src/codex.mjs';
-    const schema = { type: 'object', properties: { subject: { type: 'string' }, body: { type: 'string' } } };
-    const result = await structured({ root: null, gitDir: process.argv[1] }, { model: 'gpt-6.2-sol', effort: 'low' }, 'Write a commit message', schema, new AbortController().signal);
-    console.log(JSON.stringify(result.out));
-  `;
-  const output = execFileSync(process.execPath, ['--input-type=module', '-e', script, root], {
-    cwd: new URL('..', import.meta.url),
-    env: { ...process.env, LOUPE_CODEX: path.join(temp, 'fake-codex.cjs'), MYSQL_PWD: 'withheld' },
-  });
-  assert.deepEqual(JSON.parse(output), { subject: 'Add a check', body: '' });
-  assertInvocation(calls().at(-1), 'gpt-6.2-sol', 'low');
+test('Codex structured output never falls back to an unrelated checkout', async () => {
+  const { structured } = await import('../src/codex.mjs');
+  await assert.rejects(structured({ root: null, gitDir: root }, {}, 'test', { type: 'object', properties: {} }, new AbortController().signal), /worktree/);
 });
 
 test('stopping a Codex turn preserves partial text and clears pending', async () => {

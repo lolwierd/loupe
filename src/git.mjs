@@ -130,12 +130,13 @@ async function codeLines(root, ends) {
 
 // The files a range changes. raw gives status and blob ids, numstat the line counts; both detect renames. The patch
 // gives the code lines among them.
-export async function changedFiles(root, range) {
+export async function changedFiles(root, range, paths = null) {
+  const only = paths ? ['--', ...paths] : [];
   const ends = range.new === WORKTREE ? [range.old] : [range.old, range.new];
   const [raw, num, code] = await Promise.all([
-    git(root, ['diff', '-z', '--raw', '--no-abbrev', '-M', '--no-ext-diff', ...ends]),
-    git(root, ['diff', '-z', '--numstat', '-M', '--no-ext-diff', ...ends]),
-    codeLines(root, ends).catch(() => new Map()), // too big a patch: every file keeps git's count
+    git(root, ['diff', '-z', '--raw', '--no-abbrev', '-M', '--no-ext-diff', ...ends, ...only]),
+    git(root, ['diff', '-z', '--numstat', '-M', '--no-ext-diff', ...ends, ...only]),
+    paths ? new Map() : codeLines(root, ends).catch(() => new Map()), // too big a patch: every file keeps git's count
   ]);
   const files = [];
   const rp = raw.split('\0');
@@ -165,7 +166,7 @@ export async function changedFiles(root, range) {
   }
   if (range.new === WORKTREE) {
     // Untracked files are part of uncommitted work too: added in full.
-    const others = (await git(root, ['ls-files', '-z', '--others', '--exclude-standard'])).split('\0').filter(Boolean);
+    const others = (await git(root, ['ls-files', '-z', '--others', '--exclude-standard', ...only])).split('\0').filter(Boolean);
     if (others.length > UNTRACKED_MAX) files.untrackedSkipped = others.length - UNTRACKED_MAX;
     const format = others.length ? (await git(root, ['rev-parse', '--show-object-format'])).trim() : null;
     for (const p of others.slice(0, UNTRACKED_MAX)) {

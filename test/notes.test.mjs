@@ -316,3 +316,21 @@ test('notes from an older prompt count as unwritten, so they are written again',
   assert.deepEqual(filesNeedingNotes([file('a.go')], currentNotes({ files: { 'a.go': old } })).map((f) => f.path), ['a.go']);
   assert.equal(normalizeNotes({ notes: [] }, [file('c.go')])['c.go'].v, NOTES_VERSION);
 });
+
+test('notes share a scan across batches and wait for the matching PR checkout', async () => {
+  const repo = checkout('notes-scan');
+  for (let i = 0; i < 43; i++) repo.write('file' + i + '.ts', 'export const value = 1;\n');
+  const ws = repo.open(repo.base);
+  let scans = 0, batches = 0;
+  const files = ws.files.bind(ws);
+  ws.files = (...args) => { scans++; return files(...args); };
+  const done = watchNotes(ws, (n) => !n.pending);
+  await notes(ws, {}, async () => { batches++; return answered(); });
+  await done;
+  assert.equal(batches, 2);
+  assert.equal(scans, 1);
+  const pr = new Workspace({ id: 'not-ready', kind: 'pr', clone: repo.root });
+  pr.meta = { headFull: repo.base };
+  pr.ensureWorktree = async () => { pr.meta.headFull = 'moved'; };
+  await assert.rejects(notes(pr, {}, () => assert.fail('wrong checkout')), /worktree/);
+});
