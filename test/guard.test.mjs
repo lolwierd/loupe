@@ -138,3 +138,30 @@ test('model commands and the Git tool share secret exclusions and no ambient cre
     else process.env.MYSQL_PWD = before;
   }
 });
+
+test('session tails close on read failure and unchanged transcripts are read once', async (t) => {
+  const { contextSize } = await import('../src/claude.mjs');
+  const session = { sessionId: 'test-tail', cwd: '/project' };
+  const tail = '{"usage":{"input_tokens":4,"cache_creation_input_tokens":2,"cache_read_input_tokens":7}}';
+  let mtimeMs = 1, opened = 0, closed = 0;
+  t.mock.method(fs.promises, 'stat', async () => ({ size: tail.length, ino: 1, mtimeMs }));
+  t.mock.method(fs.promises, 'open', async () => {
+    opened++;
+    return {
+      async read(buf) {
+        if (opened === 1) throw new Error('failed read');
+        return { bytesRead: buf.write(tail) };
+      },
+      async close() { closed++; },
+    };
+  });
+  assert.equal(await contextSize(session), null);
+  assert.equal(closed, 1);
+  assert.equal(await contextSize(session), 13);
+  assert.equal(await contextSize(session), 13);
+  assert.equal(opened, 2);
+  mtimeMs++;
+  assert.equal(await contextSize(session), 13);
+  assert.equal(opened, 3);
+  assert.equal(closed, opened);
+});

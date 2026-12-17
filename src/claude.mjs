@@ -17,7 +17,7 @@ import * as codex from './codex.mjs';
 import { toolEnv, denyRead, secretPath, gitSandbox } from './isolation.mjs';
 import { ROOT, BIN, GO_ROOTS, GO_CACHE, MODELS, EFFORTS, DEFAULTS, STATE_DIR, PORT, HOME as HOME_DIR, modelKind, codexDefault, currentModel } from './config.mjs';
 import { registry, contentKey, totalsOf, settings } from './workspaces.mjs';
-import { git, uid } from './util.mjs';
+import { git, uid, Lru } from './util.mjs';
 import { WORKTREE, changedFiles, fileHunks, readWorktree } from './git.mjs';
 import { eligibleForNotes, fileNoteKey, filesNeedingNotes, currentNotes, NOTES_VERSION } from '../web/js/file-notes.js';
 import { normalizeGuide, carryChatParts, ensureIds, editGuide, guideSummary, guidePart, guideEdits, drops, chatTouchedScene, ONE } from './guide.mjs';
@@ -1176,19 +1176,28 @@ async function runNotes(ws, run, plan, targets, previous, request) {
 // The sessions you can link a chat to: the ones whose project is this repository or one of its worktrees,
 // newest first, the ones on this branch on top. loupe's own sessions are left out.
 // How much context a fork of the session starts with: the last turn's input, read from the end of its transcript.
-function contextSize(s) {
+const transcriptSizes = new Lru(200);
+export async function contextSize(s) {
   if (!s.cwd) return null;
   const file = path.join(HOME_DIR, '.claude', 'projects', s.cwd.replace(/[^a-zA-Z0-9]/g, '-'), `${s.sessionId}.jsonl`);
+  let handle;
   try {
-    const fd = fs.openSync(file, 'r');
-    const size = fs.fstatSync(fd).size, n = Math.min(size, 512 * 1024);
+    const { ino, size, mtimeMs } = await fs.promises.stat(file);
+    const stamp = [ino, size, mtimeMs].join(':');
+    const cached = transcriptSizes.get(file);
+    if (cached?.stamp === stamp) return cached.tokens;
+    handle = await fs.promises.open(file, 'r');
+    const n = Math.min(size, 512 * 1024);
     const buf = Buffer.alloc(n);
-    fs.readSync(fd, buf, 0, n, size - n);
-    fs.closeSync(fd);
+    const { bytesRead } = await handle.read(buf, 0, n, size - n);
+    if (bytesRead !== n) return null;
     const all = [...buf.toString('utf8').matchAll(/"usage":\{"input_tokens":(\d+),"cache_creation_input_tokens":(\d+),"cache_read_input_tokens":(\d+)/g)];
     const u = all.at(-1);
-    return u ? Number(u[1]) + Number(u[2]) + Number(u[3]) : s.fileSize ? Math.round(s.fileSize / 7) : null;
+    const tokens = u ? Number(u[1]) + Number(u[2]) + Number(u[3]) : s.fileSize ? Math.round(s.fileSize / 7) : null;
+    transcriptSizes.set(file, { stamp, tokens });
+    return tokens;
   } catch { return null; }
+  finally { await handle?.close().catch(() => {}); }
 }
 
 // What the Claude desktop app knows of its Code sessions, by CLI session id: whether one is archived there, and the
@@ -1233,7 +1242,7 @@ export async function sessionsFor(ws) {
   const own = new Set(registry.data.ownSessions);
   const [list, app] = await Promise.all([listSessions({ dir, limit: 200 }).catch(() => []), appSessions()]);
   const branch = ws.meta?.branch;
-  return list
+  const rows = list
     // archived: in the SDK's own mark, or in the desktop app
     .filter((s) => !own.has(s.sessionId) && !s.archived && !app.get(s.sessionId)?.archived && !(s.cwd || '').startsWith(path.join(STATE_DIR, 'worktrees')) && !TOOL_PROMPT.test(s.firstPrompt || s.summary || ''))
     .map((s) => ({
@@ -1241,8 +1250,13 @@ export async function sessionsFor(ws) {
       branch: s.gitBranch, cwd: s.cwd, at: s.lastModified, onBranch: !!branch && s.gitBranch === branch, s,
     }))
     .sort((a, b) => b.onBranch - a.onBranch || b.at - a.at)
-    .slice(0, 40)
-    .map(({ s, ...row }) => ({ ...row, tokens: contextSize(s) })); // reads each transcript's tail: only the ones shown
+    .slice(0, 40);
+  // Each tail can be half a megabyte. Keep only a few in flight at once.
+  const out = [];
+  for (let i = 0; i < rows.length; i += 4) {
+    out.push(...await Promise.all(rows.slice(i, i + 4).map(async ({ s, ...row }) => ({ ...row, tokens: await contextSize(s) }))));
+  }
+  return out;
 }
 
 // ------------------------------------------------------------------ drafts: a commit message, a PR's title and body
