@@ -214,7 +214,7 @@ async function route(req, res, url) {
     const ws = await W.openTarget(b.target, typeof b.cwd === 'string' && path.isAbsolute(b.cwd) ? b.cwd : undefined, { base: typeof b.base === 'string' ? b.base : undefined });
     if (b.link && typeof b.link === 'object' && /^[0-9a-f-]{36}$/.test(b.link.sessionId || '')) {
       await ws.ready().catch(() => {});
-      linkChat(ws, b.link);
+      await linkChat(ws, b.link);
     }
     homeEmit('workspaces', {});
     return send(res, 200, { id: ws.id, url: ws.url, status: ws.status });
@@ -247,7 +247,7 @@ async function route(req, res, url) {
       try {
         const ws = await W.openTarget(root);
         await ws.ready().catch(() => {});
-        const conv = linkChat(ws, { sessionId: s.sessionId, cwd: s.cwd, title: s.title || 'Live session', live: true });
+        const conv = await linkChat(ws, { sessionId: s.sessionId, cwd: s.cwd, title: s.title || 'Live session', live: true });
         out.push({ url: ws.url, id: ws.id, chat: conv.id });
       } catch (e) { out.push({ root, error: e.message, ...(e.blocked ? { blocked: e.blocked } : {}) }); }
     }
@@ -427,7 +427,7 @@ async function route(req, res, url) {
       return send(res, 200, { thread: th });
     }
     if (method === 'DELETE') {
-      C.stop(th.conv);
+      C.cancel(th.conv);
       ws.review.data.threads = ws.review.data.threads.filter((x) => x !== th);
       delete ws.review.data.convs[th.conv];
       ws.review.save();
@@ -437,7 +437,7 @@ async function route(req, res, url) {
   }
   if (method === 'POST' && sub === '/chats') {
     const b = await readBody(req);
-    const conv = b.link && /^[0-9a-f-]{36}$/.test(b.link.sessionId || '') ? linkChat(ws, b.link) : C.newConv(ws, 'chat', { title: String(b.title || '').slice(0, 120) || null });
+    const conv = b.link && /^[0-9a-f-]{36}$/.test(b.link.sessionId || '') ? await linkChat(ws, b.link) : C.newConv(ws, 'chat', { title: String(b.title || '').slice(0, 120) || null });
     if (!ws.review.data.chats.includes(conv.id)) ws.review.data.chats.push(conv.id);
     ws.review.save();
     ws.emit('chat', { conv });
@@ -450,6 +450,7 @@ async function route(req, res, url) {
     if (method === 'POST' && t[2] === '/stop') return send(res, 200, { stopped: C.stop(conv.id) });
     if (method === 'POST' && t[2] === '/messages') {
       const b = await readBody(req);
+      if (ws.review.retired || ws.review.data.convs[conv.id] !== conv) return send(res, 404, { error: 'no such conversation' });
       if (typeof b.text !== 'string' || !b.text.trim()) return send(res, 400, { error: 'text is required' });
       if (b.ask !== false || conv.linked?.live) {
         const problem = C.modelSwitchError(conv, b.model);
@@ -475,7 +476,7 @@ async function route(req, res, url) {
       return send(res, 200, { conv });
     }
     if (method === 'DELETE') {
-      C.stop(conv.id);
+      C.cancel(conv.id);
       L.cancel(conv.id);
       delete ws.review.data.convs[conv.id];
       ws.review.data.chats = ws.review.data.chats.filter((x) => x !== conv.id);
@@ -642,21 +643,22 @@ async function serveAvatar(res, login) {
   res.end(buf);
 }
 
-function linkChat(ws, link) {
+async function linkChat(ws, link) {
+  let cwd;
   const live = !!link.live;
   if (live) {
     const session = L.forRoot(ws.root).find((s) => s.sessionId === link.sessionId);
     if (!session) throw Object.assign(new Error('that live session is not working in this checkout'), { status: 409 });
-    link = { ...link, cwd: session.cwd };
-  }
+    cwd = session.cwd;
+  } else cwd = await C.sessionDirectory(link.sessionId);
   const existing = Object.values(ws.review.data.convs).find((c) => c.linked?.sessionId === link.sessionId && !!c.linked.live === live);
   // a session registering again says it is still working here
   // (and says where it runs now: whether the fork may edit follows that folder)
-  if (existing) { existing.linked.at = Date.now(); if (typeof link.cwd === 'string') existing.linked.cwd = link.cwd; existing.edits = !!C.editRoot(ws, existing); ws.review.save(); ws.emit('chat', { conv: existing }); nameChat(ws, existing); return existing; }
+  if (existing) { existing.linked.at = Date.now(); existing.linked.cwd = cwd; existing.edits = !!C.editRoot(ws, existing); ws.review.save(); ws.emit('chat', { conv: existing }); nameChat(ws, existing); return existing; }
   const conv = C.newConv(ws, 'chat', {
     modelKind: 'claude',
     title: String(link.title || (live ? 'Live session' : 'Linked session')).slice(0, 120),
-    linked: { sessionId: link.sessionId, cwd: typeof link.cwd === 'string' ? link.cwd : null, title: String(link.title || '').slice(0, 200), branch: link.branch || null, tokens: link.tokens || null, live, at: Date.now() },
+    linked: { sessionId: link.sessionId, cwd, title: String(link.title || '').slice(0, 200), branch: link.branch || null, tokens: link.tokens || null, live, at: Date.now() },
   }); // newConv judges edits from the linked folder
   if (!ws.review.data.chats.includes(conv.id)) ws.review.data.chats.push(conv.id);
   ws.review.save();

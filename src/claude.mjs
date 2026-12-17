@@ -11,7 +11,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
-import { query, createSdkMcpServer, tool, listSessions } from '@anthropic-ai/claude-agent-sdk';
+import { query, createSdkMcpServer, tool, listSessions, getSessionInfo } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
 import * as codex from './codex.mjs';
 import { toolEnv, denyRead, secretPath, gitSandbox } from './isolation.mjs';
@@ -83,12 +83,16 @@ const real = (p) => { try { return fs.realpathSync.native(p); } catch { return n
 // The supervisor reloads this code outside the chat sandbox. A separate development clone is fine.
 const installation = fs.realpathSync.native(ROOT);
 const overlapsInstallation = (p) => p === installation || p.startsWith(installation + path.sep) || installation.startsWith(path.join(p, path.sep));
+export async function sessionDirectory(id) {
+  const info = await getSessionInfo(id).catch(() => null);
+  return info?.cwd && path.isAbsolute(info.cwd) ? real(info.cwd) : null;
+}
 export function editRoot(ws, conv) {
   if (conv.kind !== 'chat' || ws.rec.kind !== 'local' || !ws.root) return null;
   const root = real(ws.root);
   if (!root || overlapsInstallation(root)) return null;
   // a linked session's own folder must be there and be this checkout: one that moved, or none given, only answers
-  if (conv.linked && real(conv.linked.cwd || '') !== root) return null;
+  if (conv.linked && (!conv.linked.cwd || real(conv.linked.cwd) !== root)) return null;
   return root;
 }
 // what a chat's commands may write besides the checkout: its git directory (a worktree's lives in the main clone's) and
@@ -395,17 +399,22 @@ export function ask(ws, conv, msg, { model, effort, scope = 'all', thread = null
   conv.messages.push(answer);
   conv.model = answer.model; conv.effort = answer.effort;
   ws.review.save();
-  const send = () => ws.emit('message', { conv: conv.id, msg: answer, busy: true });
+  const current = () => !r.cancelled && !ws.review.retired && ws.review.data.convs[conv.id] === conv;
+  const send = () => current() && ws.emit('message', { conv: conv.id, msg: answer, busy: true });
   send();
   const turn = async () => {
+    if (!current()) return;
     r.busy = true; answer.queued = false; send();
     r.abort = new AbortController();
     let last = 0, timer = null;
     const paint = () => { const now = Date.now(); clearTimeout(timer); if (now - last > 80) { last = now; send(); } else timer = setTimeout(() => { last = Date.now(); send(); }, 80); };
     try {
       if (!ws.root) throw new Error('the PR\'s worktree is still being made; try again in a moment');
-      // where it runs and whether it may write are read together, now: a re-link while the turn is being set up waits for the next
-      const linkedCwd = conv.linked?.cwd && fs.existsSync(conv.linked.cwd) ? conv.linked.cwd : null;
+      // Old links may have recorded a caller's directory. Resolve the original session again for each turn.
+      const source = conv.linked?.sessionId;
+      const cwd = source ? await sessionDirectory(source) : null;
+      if (!current()) return;
+      if (conv.linked) conv.linked.cwd = cwd;
       const write = editRoot(ws, conv);
       if (conv.kind === 'chat' && conv.edits !== !!write) { conv.edits = !!write; ws.review.save(); ws.emit('chat', { conv }); }
       if (answer.role === 'codex') {
@@ -421,13 +430,14 @@ export function ask(ws, conv, msg, { model, effort, scope = 'all', thread = null
         if (!answer.text && answer.notes.length) answer.text = answer.notes.pop();
         return;
       }
-      const linked = conv.linked && !conv.sessionId ? conv.linked : null;
-      const roots = [ws.root, ...(linkedCwd ? [linkedCwd] : [])];
+      const linked = source && !conv.sessionId;
+      // A foreign session contributes its conversation, never a second filesystem root.
+      const roots = [ws.root];
       const options = baseOptions(ws, {
         model: answer.model, effort: answer.effort, roots, abort: r.abort,
         append: await systemText(ws, scope, !!conv.linked, false, write),
-        resume: conv.sessionId || linked?.sessionId, fork: !!linked,
-        cwd: linkedCwd || ws.root,
+        resume: conv.sessionId || source, fork: !!linked,
+        cwd: write || ws.root,
         write, sandbox: write ? await sandboxFor(write) : null,
         conv, guide: conv.kind === 'chat' ? 'edit' : 'read',
       });
@@ -468,13 +478,21 @@ export function ask(ws, conv, msg, { model, effort, scope = 'all', thread = null
     } finally {
       clearTimeout(timer);
       answer.pending = false; r.busy = false; r.abort = null;
-      if (conv.linked && conv.sessionId) conv.linked.forked = true;
-      ws.review.save();
-      ws.emit('message', { conv: conv.id, msg: answer, busy: false });
+      if (current()) {
+        if (conv.linked && conv.sessionId) conv.linked.forked = true;
+        ws.review.save();
+        ws.emit('message', { conv: conv.id, msg: answer, busy: false });
+      }
     }
   };
-  r.chain = r.chain.then(turn, turn);
-  return r.chain;
+  const chain = r.chain = r.chain.then(turn, turn).finally(() => {
+    if (r.chain === chain && running.get(conv.id) === r) running.delete(conv.id);
+  });
+  return chain;
+}
+export function cancel(convId) {
+  const r = running.get(convId);
+  if (r) { r.cancelled = true; r.abort?.abort(); }
 }
 export function stop(convId) { const r = running.get(convId); r?.abort?.abort(); return !!r?.abort; }
 

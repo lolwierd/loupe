@@ -76,7 +76,7 @@ async function cmdOpen(target) {
   const bi = argv.indexOf('--base');
   if (bi >= 0 && argv[bi + 1]) body.base = argv[bi + 1];
   const li = argv.indexOf('--link');
-  if (li >= 0 && argv[li + 1]) body.link = { sessionId: argv[li + 1], cwd: process.cwd(), title: 'Linked from the CLI' };
+  if (li >= 0 && argv[li + 1]) body.link = { sessionId: argv[li + 1], title: 'Linked from the CLI' };
   const r = await api('/api/workspaces', { method: 'POST', body: JSON.stringify(body) });
   const u = display(s, r.url);
   if (has('--json')) return console.log(JSON.stringify({ ...r, link: u }));

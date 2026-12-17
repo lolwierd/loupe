@@ -177,6 +177,8 @@ test('Codex streams a line answer, resumes its thread, and refuses cross-kind re
     assert.equal(followUp.argv[followUp.argv.indexOf('resume') + 1], threadId);
 
     const { conv: linked } = await wsApi('/chats', { link: { sessionId: threadId, cwd: root } });
+    assert.equal(linked.linked.cwd, null);
+    assert.equal(linked.edits, false);
     const linkedRefusal = await request(workspace + `/convs/${linked.id}/messages`, { text: 'wrong kind', model: 'gpt-6.2-astra' });
     assert.deepEqual(linkedRefusal, { status: 400, body: { error: 'This conversation uses Claude. Start a new chat to switch.' } });
     assert.equal(calls().length, 3);
@@ -335,4 +337,18 @@ test('file notes run separately, persist each batch, and resend only changed or 
   } finally {
     fs.rmSync(callsFile + '.slow-notes', { force: true });
   }
+});
+
+test('deleting a busy chat discards the queued turn', async () => {
+  const { conv } = await wsApi('/chats', {});
+  const route = '/convs/' + conv.id;
+  await wsApi(route + '/messages', { text: 'simulate slow turn', model: 'gpt-6.2-sol' });
+  await until(async () => (await wsApi('/review')).convs[conv.id].messages.at(-1)?.text === 'Partial');
+  await wsApi(route + '/messages', { text: 'must never start', model: 'gpt-6.2-sol' });
+  const before = calls().length;
+  const res = await fetch(url + workspace + route, { method: 'DELETE', headers: { 'X-Loupe': '1' } });
+  assert.equal(res.status, 200);
+  await delay(500);
+  assert.equal(calls().length, before);
+  assert.equal((await wsApi('/review')).convs[conv.id], undefined);
 });
