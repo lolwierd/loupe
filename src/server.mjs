@@ -765,7 +765,9 @@ export async function start() {
   const onTls = (process.env.LOUPE_TLS_PORT || (!flag('no-80') && process.env.LOUPE_NO_80 !== '1')) ? await startTls(tlsPort) : false;
   const mdnsOn = !flag('no-mdns') && process.env.LOUPE_NO_MDNS !== '1';
   if (mdnsOn) startMdns();
-  if (onTls) HTTPS_ORIGIN = `https://${HOSTNAME}${tlsPort === 443 ? '' : ':' + tlsPort}`;
+  // LOUPE_PUBLIC_HTTPS=1: a proxy in front holds 443 and passes https on to tlsPort, so the address people use has no port.
+  const public443 = tlsPort === 443 || process.env.LOUPE_PUBLIC_HTTPS === '1';
+  if (onTls) HTTPS_ORIGIN = `https://${HOSTNAME}${public443 ? '' : ':' + tlsPort}`;
   DISPLAY = !mdnsOn ? `http://127.0.0.1:${PORT}` : HTTPS_ORIGIN || `http://${HOSTNAME}${on80 ? '' : ':' + PORT}`;
   console.log(`open ${DISPLAY}`);
   watchWeb();
