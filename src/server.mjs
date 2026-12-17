@@ -21,6 +21,7 @@ import * as L from './live.mjs';
 import * as U from './update.mjs';
 import * as A from './actions.mjs';
 import { pageStack } from './stacks.mjs';
+import { getSessionInfo } from '@anthropic-ai/claude-agent-sdk';
 import { highlightJSON, initHighlightCache, primeHighlight } from './highlight-cache.mjs';
 import { goplsFor, lspState, stopAll, readableExternal, lineAt } from './lsp.mjs';
 import { uid, safeRel } from './util.mjs';
@@ -461,7 +462,7 @@ async function route(req, res, url) {
     }
     if (method === 'PATCH') {
       const b = await readBody(req);
-      if (typeof b.title === 'string') conv.title = b.title.slice(0, 120);
+      if (typeof b.title === 'string') { conv.title = b.title.slice(0, 120); conv.renamed = true; }
       ws.review.save(); ws.emit('chat', { conv });
       return send(res, 200, { conv });
     }
@@ -637,7 +638,7 @@ function linkChat(ws, link) {
   const existing = Object.values(ws.review.data.convs).find((c) => c.linked?.sessionId === link.sessionId && !!c.linked.live === live);
   // a session registering again says it is still working here
   // (and says where it runs now: whether the fork may edit follows that folder)
-  if (existing) { existing.linked.at = Date.now(); if (typeof link.cwd === 'string') existing.linked.cwd = link.cwd; existing.edits = !!C.editRoot(ws, existing); ws.review.save(); ws.emit('chat', { conv: existing }); return existing; }
+  if (existing) { existing.linked.at = Date.now(); if (typeof link.cwd === 'string') existing.linked.cwd = link.cwd; existing.edits = !!C.editRoot(ws, existing); ws.review.save(); ws.emit('chat', { conv: existing }); nameChat(ws, existing); return existing; }
   const conv = C.newConv(ws, 'chat', {
     modelKind: 'claude',
     title: String(link.title || (live ? 'Live session' : 'Linked session')).slice(0, 120),
@@ -646,7 +647,28 @@ function linkChat(ws, link) {
   if (!ws.review.data.chats.includes(conv.id)) ws.review.data.chats.push(conv.id);
   ws.review.save();
   ws.emit('chat', { conv });
+  nameChat(ws, conv);
   return conv;
+}
+
+// A linked chat goes by its session's name in Claude Code (the one the app shows, renames included), looked up after
+// the link. The mod can only send the first message it still sees, which after a compaction is any question from the
+// middle of the session. A chat renamed here keeps its name; only the newest lookup for a chat applies.
+const naming = new Map(); // conv id -> the newest lookup
+async function nameChat(ws, conv) {
+  const asked = Symbol();
+  naming.set(conv.id, asked);
+  const name = await getSessionInfo(conv.linked.sessionId).then((s) => s?.customTitle?.replace(/\s+/g, ' ').trim() || null, () => null);
+  if (naming.get(conv.id) !== asked) return;
+  naming.delete(conv.id);
+  if (!name || W.get(ws.id) !== ws || ws.review.data.convs[conv.id] !== conv || name.slice(0, 200) === conv.linked.title) return;
+  // before `renamed` was kept, a title that is neither the session's nor a default was given here
+  if (!conv.renamed && ![conv.linked.title.slice(0, 120), 'Linked session', 'Live session'].includes(conv.title)) conv.renamed = true;
+  conv.linked.title = name.slice(0, 200);
+  if (!conv.renamed) conv.title = name.slice(0, 120);
+  ws.review.save();
+  ws.emit('chat', { conv });
+  homeEmit('workspaces', {});
 }
 
 // Live chats follow their session: offline when it leaves live mode, back when it returns.
