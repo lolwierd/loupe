@@ -530,7 +530,8 @@ test('file notes wait for a local change to settle and respect the automatic set
 
 test('a failed notes event and a daemon restart rearm automatic notes on the current change', () => {
   const source = fs.readFileSync(new URL('../web/js/main.js', import.meta.url), 'utf8');
-  const live = source.slice(source.indexOf('let wsEs = null;'), source.indexOf('let changedT = null;'));
+  const live = source.slice(source.indexOf('let fileRequest'), source.indexOf('async function loadFiles'))
+    + source.slice(source.indexOf('let wsEs = null;'), source.indexOf('let changedT = null;'));
   const S = { id: 'test', boot: 'before', review: {} };
   const events = new Map();
   let reloads = 0, scheduled = 0;
@@ -624,4 +625,37 @@ test('home reserves merge readiness for a clean non-draft approval', () => {
   assert.equal(word({ checks: 'PENDING' }), 'Checks running');
   assert.equal(word({ checks: 'SUCCESS' }), 'Approved');
   assert.equal(word({ checks: 'SUCCESS', clean: true }), 'Ready to merge');
+});
+
+test('a late review read keeps final answers, marks and checks delivered by the stream', () => {
+  const source = fs.readFileSync(new URL('../web/js/main.js', import.meta.url), 'utf8');
+  const code = source.slice(source.indexOf('let fileRequest'), source.indexOf('async function loadFiles'));
+  const snapshot = () => ({ convs: { c: { messages: [{ id: 'm', pending: true }] } }, checks: {}, viewed: {} });
+  const S = { id: 'pr', review: snapshot() };
+  const { beginReviewRead, receiveMessage, receiveMarks } = vm.runInNewContext(code + '\n({ beginReviewRead, receiveMessage, receiveMarks })', { S });
+  const first = beginReviewRead(), second = beginReviewRead();
+  for (const pending of [true, false]) receiveMessage({ conv: 'c', msg: { id: 'm', pending }, busy: pending });
+  receiveMarks({ marks: [{ path: '__proto__', viewed: ['done'] }], checks: { checked: true } });
+  second(snapshot());
+  first(snapshot());
+  assert.equal(S.review.convs.c.messages.length, 1);
+  assert.equal(S.review.convs.c.messages[0].pending, false);
+  assert.equal(S.review.checks.checked, true);
+  assert.deepEqual(S.review.viewed.__proto__, ['done']);
+});
+
+test('a forced ship refresh wins even if the first request finishes last', async () => {
+  const source = fs.readFileSync(new URL('../web/js/sheets.js', import.meta.url), 'utf8');
+  const code = source.slice(source.indexOf('let loading'), source.indexOf('const picked')).replace('export ', '');
+  const S = { id: 'ws', ws: { kind: 'local' } }, pending = [];
+  const load = vm.runInNewContext(code + '\nloadShip', {
+    S, hooks: {}, cur: null, wsApi: (p) => p, api: () => new Promise((resolve) => pending.push(resolve)),
+  });
+  const a = load(), b = load(true);
+  pending[1]({ branch: 'new', wip: [{ path: 'new' }] });
+  await b;
+  pending[0]({ branch: 'old', wip: [{ path: 'old' }] });
+  await a;
+  assert.equal(S.ship.branch, 'new');
+  assert.deepEqual([...S.shipSel], ['new']);
 });

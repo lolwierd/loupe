@@ -17,23 +17,28 @@ import { reviewEventBlock } from './review-state.js';
 // ------------------------------------------------------------------ the branch, read from git (checkouts only)
 let loading = null;
 export async function loadShip(force = false, again = true) {
-  if (S.ws?.kind !== 'local') { S.ship = null; return null; }
-  if (loading && !force) return loading;
-  loading = api(wsApi('/ship')).then((st) => {
+  if (S.ws?.kind !== 'local') { loading = null; S.ship = null; return null; }
+  if (loading && loading.id === S.id && !force) return loading.promise;
+  const request = loading = { id: S.id };
+  const current = () => loading === request && request.id === S.id;
+  request.promise = api(wsApi('/ship')).then((st) => {
+    if (!current()) return S.ship;
     S.ship = st;
     S.shipSel ||= new Set();
     const known = S.shipKnown ||= new Set();
     // new files start picked, but not under an open commit sheet, whose list was drawn without them: they are picked when
     // it next opens
     if (cur?.kind !== 'commit') for (const f of st.wip) if (!known.has(f.path)) { known.add(f.path); S.shipSel.add(f.path); }
-    for (const p of [...S.shipSel]) if (!st.wip.some((f) => f.path === p)) S.shipSel.delete(p);
+    const paths = new Set(st.wip.map((f) => f.path));
+    for (const p of S.shipSel) if (!paths.has(p)) S.shipSel.delete(p);
     return st;
-  }).catch((e) => { S.ship = { error: e.message }; return S.ship; }).finally(() => {
+  }).catch((e) => { if (current()) S.ship = { error: e.message }; return S.ship; }).finally(() => {
+    if (!current()) return;
     loading = null; hooks.shipChanged?.();
     // read before the daemon had GitHub's answer, which the page has now (it landed while this was on its way): once more
     if (again && S.ship?.githubRead === false && S.github?.at) loadShip(true, false);
   });
-  return loading;
+  return request.promise;
 }
 const picked = () => (S.ship?.wip || []).filter((f) => S.shipSel.has(f.path)).map((f) => f.path);
 

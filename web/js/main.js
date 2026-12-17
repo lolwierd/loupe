@@ -50,10 +50,10 @@ Object.assign(hooks, {
   shipChanged: () => { renderGo(); renderGhLink(); },
   // After a write: GitHub's side and the review state are read again, so what you did shows where it happened.
   afterAct: async () => {
-    const id = S.id;
+    const id = S.id, finish = beginReviewRead();
     const [review, github] = await Promise.all([api(`/api/w/${id}/review`).catch(() => null), api(`/api/w/${id}/github`).catch(() => null)]);
+    finish(review);
     if (S.id !== id) return;
-    if (review) S.review = review;
     if (github) S.github = github;
     for (const f of S.files) updateCard(f.path);
     renderAllBodies(); renderTree(); renderTabs(); renderProgress(); renderGo();
@@ -217,10 +217,52 @@ function showState(title, text, error) {
 // daemon says GitHub was asked again after every ask (each minute, and each time you come back), mostly with nothing new.
 // `at`, when it last asked, always differs.
 const ghSame = (a, b) => !!a && !!b && JSON.stringify({ ...a, at: 0 }) === JSON.stringify({ ...b, at: 0 });
-let fileRequest = 0;
+let fileRequest = 0, reviewRequest = 0, accepted = 0;
+const reads = new Set();
+// A review can arrive before the files it travels with. Replay what the stream said in the meantime,
+// keeping just the last version of each growing message. An older read never replaces a newer one.
+function beginReviewRead() {
+  const id = S.id, n = ++reviewRequest, events = new Map();
+  reads.add(events);
+  return (snapshot) => {
+    reads.delete(events);
+    if (!snapshot || id !== S.id || n < accepted) return;
+    accepted = n;
+    for (const apply of events.values()) apply(snapshot);
+    S.review = snapshot;
+  };
+}
+function reviewChange(apply, key) {
+  for (const events of reads) {
+    const k = key || apply;
+    events.delete(k);
+    events.set(k, apply);
+  }
+  apply(S.review);
+}
+function receiveMessage(d) {
+  reviewChange((r) => {
+    const conv = r.convs[d.conv] ||= { id: d.conv, messages: [] };
+    const i = conv.messages.findIndex((m) => m.id === d.msg.id);
+    if (i >= 0) conv.messages[i] = d.msg; else conv.messages.push(d.msg);
+    if (d.msg.model && d.msg.role !== 'user') { conv.modelKind = d.msg.role; conv.model = d.msg.model; conv.effort = d.msg.effort; }
+    conv.busy = !!d.busy;
+  }, d.conv + '/' + d.msg.id);
+}
+function receiveMarks(d) {
+  reviewChange((r) => {
+    for (const k of ['seenHead', 'checks', 'verdict']) if (k in d) r[k] = d[k];
+    for (const mark of d.marks || []) for (const key of ['viewed', 'unviewed']) {
+      const map = r[key] ||= Object.create(null);
+      if (mark[key]) Object.defineProperty(map, mark.path, { value: mark[key], enumerable: true, configurable: true, writable: true });
+      else delete map[mark.path];
+    }
+  });
+}
 async function loadFiles(reason) {
   const id = S.id, request = ++fileRequest;
   const current = () => id === S.id && request === fileRequest;
+  const finish = beginReviewRead();
   const briefAtRequest = S.review.brief;
   const notesAtRequest = S.review.notes;
   let files, review;
@@ -228,8 +270,8 @@ async function loadFiles(reason) {
   const drawStack = askStack(); // beside the files: it is drawn once they are
   try {
     [files, review] = await Promise.all([api(wsApi('/files')), api(`/api/w/${S.id}/review`)]);
-  } catch (e) { if (current()) { showState('Could not read the change', e.message, true); drawStack(); } return; } // its stack still lands
-  if (!current()) return;
+  } catch (e) { finish(); if (current()) { showState('Could not read the change', e.message, true); drawStack(); } return; } // its stack still lands
+  if (!current()) return finish();
   const comparison = `${files.old}:${files.new}`;
   // A read again of the change already drawn: coming back to a tab whose stream slept, or the daemon saying it moved.
   // When no file's content moved (the key is every file's blobs, the working tree's hashed from disk), the cards, their
@@ -253,7 +295,8 @@ async function loadFiles(reason) {
   if (S.review.brief !== briefAtRequest) review.brief = S.review.brief; // (what can be undone on it travels with it, as brief.edits)
   if (S.review.notes !== notesAtRequest) review.notes = S.review.notes;
   const before = S.review;
-  S.review = review;
+  finish(review);
+  review = S.review;
   S.github ||= { pr: null, threads: [] };
   // GitHub's side (the PR, its checks, its threads) is never waited for: it lands when it lands.
   ghReq.then((gh) => {
@@ -641,37 +684,30 @@ function listenWs() {
   on('settings', (st) => { S.app.settings = st; for (const f of S.files) updateCard(f.path); progress(); maybeAutoNotes(); });
   on('review', (d) => {
     const files = d.marks || [];
-    if ('seenHead' in d) S.review.seenHead = d.seenHead;
-    for (const mark of files) {
-      for (const key of ['viewed', 'unviewed']) {
-        const map = S.review[key] ||= Object.create(null);
-        if (mark[key]) Object.defineProperty(map, mark.path, { value: mark[key], enumerable: true, configurable: true, writable: true });
-        else delete map[mark.path];
-      }
-      if (S.byPath.has(mark.path)) updateCard(mark.path);
-    }
-    if ('verdict' in d) { S.review.verdict = d.verdict; if (S.tab === 'overview') renderPanel(); } // your verdict, sent from another page too
-    if (d.checks) { S.review.checks = d.checks; for (const b of $$('.gck')) { const on = !!d.checks[b.dataset.key]; b.classList.toggle('on', on); b.setAttribute('aria-pressed', String(on)); } }
+    receiveMarks(d);
+    for (const mark of files) if (S.byPath.has(mark.path)) updateCard(mark.path);
+    if ('verdict' in d && S.tab === 'overview') renderPanel();
+    if (d.checks) { for (const b of $$('.gck')) { const on = !!d.checks[b.dataset.key]; b.classList.toggle('on', on); b.setAttribute('aria-pressed', String(on)); } }
     if (files.length || d.checks || 'verdict' in d) progress(files.length === 1 && !d.checks ? files[0].path : null);
   });
   on('thread', (d) => {
-    let p = null;
-    if (d.deleted) { const th = S.review.threads.find((t) => t.id === d.deleted); p = th?.path; S.review.threads = S.review.threads.filter((t) => t.id !== d.deleted); }
-    else {
-      const i = S.review.threads.findIndex((t) => t.id === d.thread.id);
-      if (i >= 0) S.review.threads[i] = d.thread; else S.review.threads.push(d.thread);
-      if (d.conv) S.review.convs[d.conv.id] = { ...d.conv, messages: mergeMsgs(S.review.convs[d.conv.id]?.messages, d.conv.messages) };
-      p = d.thread.path;
-    }
+    const p = d.deleted ? S.review.threads.find((t) => t.id === d.deleted)?.path : d.thread.path;
+    reviewChange((r) => {
+      if (d.deleted) {
+        const th = r.threads.find((t) => t.id === d.deleted);
+        if (th) delete r.convs[th.conv];
+        r.threads = r.threads.filter((t) => t.id !== d.deleted);
+      } else {
+        const i = r.threads.findIndex((t) => t.id === d.thread.id);
+        if (i >= 0) r.threads[i] = d.thread; else r.threads.push(d.thread);
+        if (d.conv) r.convs[d.conv.id] = { ...d.conv, messages: mergeMsgs(r.convs[d.conv.id]?.messages, d.conv.messages) };
+      }
+    });
     if (p && S.rows.has(p) && !document.activeElement?.closest?.(`.file[data-p="${CSS.escape(p)}"] .composer`)) renderBody(p);
     if (p) hooks.threadsChanged(p);
   });
   on('message', (d) => {
-    const conv = S.review.convs[d.conv] || (S.review.convs[d.conv] = { id: d.conv, messages: [] });
-    const i = conv.messages.findIndex((m) => m.id === d.msg.id);
-    if (i >= 0) conv.messages[i] = d.msg; else conv.messages.push(d.msg);
-    if (d.msg.model && d.msg.role !== 'user') { conv.modelKind = d.msg.role; conv.model = d.msg.model; conv.effort = d.msg.effort; }
-    conv.busy = !!d.busy;
+    receiveMessage(d);
     const th = S.review.threads.find((t) => t.conv === d.conv);
     if (!document.querySelector(`[data-conv="${d.conv}"]`)) {
       if (S.tab === 'chat' && S.chat === d.conv) renderPanel();
@@ -683,14 +719,17 @@ function listenWs() {
     renderTabs(); syncMote();
   });
   on('chat', (d) => {
-    if (d.deleted) { delete S.review.convs[d.deleted]; S.review.chats = S.review.chats.filter((x) => x !== d.deleted); if (S.chat === d.deleted) S.chat = null; }
-    else { S.review.convs[d.conv.id] = { ...d.conv, messages: mergeMsgs(S.review.convs[d.conv.id]?.messages, d.conv.messages) }; if (!S.review.chats.includes(d.conv.id)) S.review.chats.push(d.conv.id); }
+    reviewChange((r) => {
+      if (d.deleted) { delete r.convs[d.deleted]; r.chats = r.chats.filter((x) => x !== d.deleted); }
+      else { r.convs[d.conv.id] = { ...d.conv, messages: mergeMsgs(r.convs[d.conv.id]?.messages, d.conv.messages) }; if (!r.chats.includes(d.conv.id)) r.chats.push(d.conv.id); }
+    });
+    if (d.deleted && S.chat === d.deleted) S.chat = null;
     if (S.tab === 'chat' && !document.activeElement?.closest?.('#chatbox')) renderPanel(); else renderTabs();
     renderGo(); syncMote();
   });
   on('brief', (d) => {
     const was = S.review.brief;
-    S.review.brief = d; // it carries what can be undone on it (brief.edits): one event, so the two never disagree
+    reviewChange((r) => { r.brief = d; }, 'brief'); // it carries what can be undone on it (brief.edits): one event, so the two never disagree
     guideEditsChanged(was?.edits, d.edits);
     // while it is being written, only the line that says what it is reading changes (unless a chat changed the guide meanwhile)
     if (d.pending && was?.pending && guideOf(d) === guideOf(was)) { hooks.briefStep?.(); hooks.mapStep?.(); return; }
@@ -700,7 +739,7 @@ function listenWs() {
   });
   on('notes', (d) => {
     const before = S.review.notes;
-    S.review.notes = d;
+    reviewChange((r) => { r.notes = d; }, 'notes');
     if (!d.pending && d.error) resetNotesAttempt(notesChange);
     updateFileNotes(before);
     maybeAutoNotes();
