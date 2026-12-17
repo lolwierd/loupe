@@ -145,7 +145,7 @@ export function msgHTML(m) {
   return `<div class="msg${me ? ' me' : ''}" data-m="${esc(m.id)}">` +
     `<div class="mmeta">${me || codex ? '' : spark(16, !m.pending, 'Claude')}<span class="who ${me ? 'me' : codex ? 'codex' : 'claude'}">${who}</span>${me ? '' : `<span class="model">${esc(modelName(m.model))}${m.effort ? ' · ' + esc(m.effort) : ''}</span>`}<span class="t">${ago(m.at)}</span>` +
     `${!me && m.pending && !m.queued && !m.live ? `<span class="sp"></span><button class="link" data-act="stop">Stop</button>` : ''}</div>` +
-    atts + steps + (m.text ? `<div class="md">${md(m.text, { images: !codex })}</div>` : '') + working +
+    atts + steps + (!m.text ? '' : m.pending ? `<div class="md streaming" style="white-space:pre-wrap">${esc(m.text)}</div>` : `<div class="md">${md(m.text, { images: !codex })}</div>`) + working +
     (m.error ? `<div class="err">${esc(m.error)}</div>` : '') + (m.foot && !m.pending ? `<div class="mfoot">${esc(m.foot)}</div>` : '') + `</div>`;
 }
 

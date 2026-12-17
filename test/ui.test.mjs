@@ -659,3 +659,39 @@ test('a forced ship refresh wins even if the first request finishes last', async
   assert.equal(S.ship.branch, 'new');
   assert.deepEqual([...S.shipSel], ['new']);
 });
+
+test('a new side chat sends the scope selected when the question was asked', async () => {
+  const src = fs.readFileSync(new URL('../web/js/panel.js', import.meta.url), 'utf8');
+  const code = src.slice(src.indexOf('let chatSending'), src.indexOf('function chatPicker'));
+  const S = { id: 'ws', review: { chats: [], convs: {} }, scope: 'wip', attach: [] };
+  let sent;
+  const send = vm.runInNewContext(code + '\nchatSend', {
+    S, $: () => ({ value: 'review this' }), follow() {}, convOf() {}, rememberRun() {}, runOf: () => ({}), wsApi: (p) => p,
+    api: async (path, opts) => {
+      if (path === '/chats') { S.scope = 'all'; return { conv: { id: 'c' } }; }
+      sent = opts.body;
+    },
+  });
+  await send();
+  assert.equal(sent.scope, 'wip');
+});
+
+test('successive streaming updates append a text suffix without redrawing the message or tabs', () => {
+  const panel = fs.readFileSync(new URL('../web/js/panel.js', import.meta.url), 'utf8');
+  const main = fs.readFileSync(new URL('../web/js/main.js', import.meta.url), 'utf8');
+  const msg = { id: 'm', pending: true, text: 'a' };
+  const S = { review: { convs: { c: { busy: true, messages: [msg] } } } };
+  const appended = [];
+  const el = { querySelector: () => ({ firstChild: { length: 1, appendData: (s) => appended.push(s) } }) };
+  const box = { querySelector: () => el, closest: () => null };
+  const read = main.slice(main.indexOf('let fileRequest'), main.indexOf('async function loadFiles'));
+  const handler = main.slice(main.indexOf("  on('message', (d)"), main.indexOf("  on('chat', (d)"));
+  const paint = panel.slice(panel.indexOf('export function paintMessage')).replace('export ', '');
+  let update;
+  vm.runInNewContext(read + paint + '\n' + handler, {
+    S, on: (_, fn) => { update = fn; }, CSS: { escape: String }, $$: () => [box],
+  });
+  update({ conv: 'c', busy: true, msg: { ...msg, text: 'ab' } });
+  assert.deepEqual(appended, ['b']);
+  assert.equal(S.review.convs.c.messages[0].text, 'ab');
+});

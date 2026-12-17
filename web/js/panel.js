@@ -366,6 +366,7 @@ async function chatSend() {
   const text = ta.value.trim();
   if (!text || chatSending) return; // one question per send, even while a new chat is still being made
   chatSending = true;
+  const scope = S.scope; // creating the chat may outlast a scope change
   follow($('#chatlog'));
   let conv = convOf(S.chat);
   const run = conv?.linked?.live ? {} : runOf($('#chatbox'));
@@ -380,7 +381,7 @@ async function chatSend() {
     }
     attachments = S.attach;
     S.attach = []; S.chatDraft = ''; ta.value = '';
-    await api(`/api/w/${S.id}/convs/${conv.id}/messages`, { method: 'POST', body: { text, attachments, ...run } });
+    await api(`/api/w/${S.id}/convs/${conv.id}/messages`, { method: 'POST', body: { text, attachments, ...run, scope } });
   } catch (e) { toast(e.message, { fail: true }); S.attach = attachments || []; S.chatDraft = text; renderPanel(); } // nothing is lost: the lines come back too
   finally { chatSending = false; }
 }
@@ -714,11 +715,20 @@ document.addEventListener('keydown', (e) => {
 });
 
 // A message changed: draw it wherever its conversation is on screen (its thread inline, or the chat).
-export function paintMessage(convId, msg) {
+export function paintMessage(convId, msg, previous) {
   for (const box of $$(`[data-conv="${convId}"]`)) {
     const el = box.querySelector(`.msg[data-m="${CSS.escape(msg.id)}"]`);
     const log = box.closest('.chatlog'); // the chat's log, or a question's follow-ups
     const keep = log && following(log);
+    // Keep the growing text node and any expanded tool details. Format Markdown once the answer lands.
+    const text = el?.querySelector('.streaming')?.firstChild;
+    if (text && previous?.text && msg.pending && msg.text?.startsWith(previous.text)
+        && text.length === previous.text.length && previous.tools?.length === msg.tools?.length
+        && previous.notes?.length === msg.notes?.length && previous.model === msg.model) {
+      text.appendData(msg.text.slice(previous.text.length));
+      if (keep) log.scrollTop = log.scrollHeight;
+      continue;
+    }
     const was = el?.querySelector('.mmeta canvas.spark:not(.still)');
     if (el) el.outerHTML = msgHTML(msg); else box.insertAdjacentHTML('beforeend', msgHTML(msg));
     if (was && !msg.pending) box.querySelector(`.msg[data-m="${CSS.escape(msg.id)}"] .mmeta canvas.spark`)?.classList.add('landed');

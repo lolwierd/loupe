@@ -241,13 +241,16 @@ function reviewChange(apply, key) {
   apply(S.review);
 }
 function receiveMessage(d) {
+  let streaming;
   reviewChange((r) => {
     const conv = r.convs[d.conv] ||= { id: d.conv, messages: [] };
-    const i = conv.messages.findIndex((m) => m.id === d.msg.id);
+    const i = conv.messages.findLastIndex((m) => m.id === d.msg.id);
+    if (conv.busy && d.busy && conv.messages[i]?.pending && d.msg.pending) streaming = conv.messages[i];
     if (i >= 0) conv.messages[i] = d.msg; else conv.messages.push(d.msg);
     if (d.msg.model && d.msg.role !== 'user') { conv.modelKind = d.msg.role; conv.model = d.msg.model; conv.effort = d.msg.effort; }
     conv.busy = !!d.busy;
   }, d.conv + '/' + d.msg.id);
+  return streaming;
 }
 function receiveMarks(d) {
   reviewChange((r) => {
@@ -707,7 +710,8 @@ function listenWs() {
     if (p) hooks.threadsChanged(p);
   });
   on('message', (d) => {
-    receiveMessage(d);
+    const growing = receiveMessage(d);
+    if (growing) return paintMessage(d.conv, d.msg, growing);
     const th = S.review.threads.find((t) => t.conv === d.conv);
     if (!document.querySelector(`[data-conv="${d.conv}"]`)) {
       if (S.tab === 'chat' && S.chat === d.conv) renderPanel();
