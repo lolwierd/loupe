@@ -580,6 +580,12 @@ test('file cards draw current notes above the diff and mark older notes when idl
   S.review.notes.error = 'model failed';
   assert.match(draw(moved), /Written for an earlier version\./);
   assert.doesNotMatch(draw(file), /Written for an earlier version\./);
+  const special = { ...file, path: 'constructor' };
+  const entry = { key: fileNoteKey(special), note: 'an inherited note' };
+  S.review.notes.files = Object.create({ constructor: entry });
+  assert.doesNotMatch(draw(special), /an inherited note/);
+  S.review.notes.files.constructor = { ...entry, note: 'a saved note' };
+  assert.match(draw(special), /a saved note/);
 });
 
 test('GitHub emoji shortcodes become emoji, beside links and from the full list', async () => {

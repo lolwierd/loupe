@@ -49,9 +49,10 @@ export function orderedFiles() {
 const STATUS = { A: 'added', D: 'deleted', M: 'modified', R: 'renamed', C: 'copied', T: 'type changed' };
 export function statusGlyph(f) { const s = f.untracked ? 'A' : f.status; return `<span class="st ${s}" title="${STATUS[s] || s}${f.untracked ? ', untracked' : ''}">${s}</span>`; }
 
+const noteAt = (notes, path) => notes?.files && Object.hasOwn(notes.files, path) ? notes.files[path] : undefined;
 function fileNoteHTML(f) {
   const notes = S.review.notes;
-  const entry = notes?.files?.[f.path];
+  const entry = noteAt(notes, f.path);
   if (!entry?.note || !eligibleForNotes(f)) return '';
   const stale = entry.key !== fileNoteKey(f);
   if (stale && notes.pending && !notes.error) return '';
@@ -65,7 +66,7 @@ export function updateFileNotes(before) {
     if (!note) continue;
     const html = fileNoteHTML(f);
     if (note.innerHTML !== html) note.innerHTML = html;
-    const saved = S.review.notes?.files?.[f.path], was = before?.files?.[f.path];
+    const saved = noteAt(S.review.notes, f.path), was = noteAt(before, f.path);
     const landed = saved?.key === fileNoteKey(f) && (saved.key !== was?.key || saved.note !== was?.note);
     if (landed && html && !S.shut.has(f.path) && !reducedMotion()) {
       note.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 120, easing: 'ease-out' });
