@@ -52,12 +52,17 @@ function sendJSON(res, code, json) {
   res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
   res.end(json);
 }
-function readBody(req) {
-  return new Promise((resolve, reject) => {
-    let raw = '';
-    req.on('data', (c) => { raw += c; if (raw.length > 4e6) { reject(new Error('body too large')); req.destroy(); } });
-    req.on('end', () => { try { resolve(raw ? JSON.parse(raw) : {}); } catch (e) { reject(new Error('the body is not JSON')); } });
-  });
+async function readBody(req) {
+  const chunks = [];
+  let size = 0;
+  // The stream rejects on errors and aborted requests. A UTF-8 character can span chunks.
+  for await (const chunk of req) {
+    if ((size += chunk.length) > 4e6) throw Object.assign(new Error('body too large'), { status: 413 });
+    chunks.push(chunk);
+  }
+  if (req.aborted) throw new Error('request aborted');
+  try { return size ? JSON.parse(Buffer.concat(chunks, size).toString('utf8')) : {}; }
+  catch { throw Object.assign(new Error('the body is not JSON'), { status: 400 }); }
 }
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.json': 'application/json', '.woff2': 'font/woff2' };
 function serveFile(res, file) {
@@ -141,7 +146,9 @@ async function route(req, res, url) {
     // Chrome sends no Sec-Fetch-Site to a plain-http name that is not localhost (loupe.local is one), so then the Referer is
     // what says where the link was; a typed address, a bookmark and a page that hides its referrer arrive without either.
     const sfs = req.headers['sec-fetch-site'], ref = req.headers.referer;
-    const nav = sfs ? (['none', 'same-origin', 'same-site'].includes(sfs) ? 'trusted' : 'cross-site') : ref && !originOk(ref) ? 'cross-site' : 'trusted';
+    // A source can suppress both signals. The CLI opens the workspace by POST first, so its link already resolves.
+    const trusted = sfs ? ['none', 'same-origin'].includes(sfs) : ref && originOk(ref);
+    const nav = trusted ? 'trusted' : 'cross-site';
     const html = fs.readFileSync(path.join(WEB, 'index.html'), 'utf8').replace('<head>', `<head>\n<meta name="loupe-nav" content="${nav}">`);
     // Scripts only from loupe itself: even if other people's markdown (a PR body, a comment) slipped an element past
     // the renderer, nothing in it could run next to the Approve and Push buttons.

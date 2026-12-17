@@ -94,7 +94,10 @@ test('l.local is not one of loupe\'s own hosts', async () => {
 });
 test('a page reached from a link on another site says so, even when the browser sends no Sec-Fetch-Site', async () => {
   const nav = async (headers) => /name="loupe-nav" content="(\w[\w-]*)"/.exec((await req('GET', '/acme/widgets/pull/1', { headers })).body)?.[1];
-  assert.equal(await nav({}), 'trusted');
+  assert.equal(await nav({}), 'cross-site');
+  assert.equal(await nav({ 'Sec-Fetch-Site': 'same-site' }), 'cross-site');
+  assert.equal(await nav({ 'Sec-Fetch-Site': 'same-origin' }), 'trusted');
+  assert.equal((await req('GET', '/api/resolve?path=acme/widgets/pull/1')).status, 404);
   assert.equal(await nav({ Referer: `http://loupe.local:${port}/home` }), 'trusted');
   assert.equal(await nav({ Referer: 'https://github.com/' }), 'cross-site');
   assert.equal(await nav({ 'Sec-Fetch-Site': 'cross-site' }), 'cross-site');
@@ -258,4 +261,15 @@ test('a scene document that is not there, or a draft that is not, is not found; 
   assert.equal((await req('GET', '/scene-doc/no-ws/no-scene', { host: h })).status, 404);
   const host = await req('GET', '/scene-host', { host: h });
   assert.equal(host.status, 200); assert.match(host.headers['content-security-policy'], /script-src 'none'/); assert.match(host.headers['content-security-policy'], /frame-ancestors 'none'/);
+});
+
+test('request bodies decode split UTF-8 once and reject an aborted stream', async () => {
+  const { Readable } = await import('node:stream');
+  const src = fs.readFileSync(path.join(ROOT, 'src/server.mjs'), 'utf8');
+  const read = Function(src.slice(src.indexOf('async function readBody'), src.indexOf('const TYPES =')) + 'return readBody')();
+  const bytes = Buffer.from('{"text":"漢字"}');
+  assert.deepEqual(await read(Readable.from([...bytes].map((n) => Buffer.from([n])))), { text: '漢字' });
+  const aborted = new Readable({ read() { this.destroy(new Error('aborted')); } });
+  await assert.rejects(read(aborted), /aborted/);
+  await assert.rejects(read(Readable.from([Buffer.alloc(4000001)])), { status: 413 });
 });
