@@ -202,8 +202,9 @@ export async function prForBranch(owner, repo, branch) {
   return pick ? pick.number : null;
 }
 
+// owner/repo of a remote on github.com itself: https://, ssh:// or git:// (a user and port allowed), or user@github.com:
 export function githubRepoOf(url) {
-  const m = /github\.com[:/]([\w.-]+)\/([\w.-]+?)(?:\.git)?\/?$/i.exec(String(url || '').trim());
+  const m = /^(?:(?:https?|ssh|git):\/\/(?:[^@/]+@)?(?:www\.)?github\.com(?::\d+)?\/|(?:[^@/:]+@)?github\.com:)([\w.-]+)\/([\w.-]+?)(?:\.git)?\/?$/i.exec(String(url || '').trim());
   return m ? { owner: m[1], repo: m[2] } : null;
 }
 

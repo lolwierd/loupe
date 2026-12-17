@@ -4,6 +4,7 @@
 //   3. commits off the trunk, including local branch creation records.
 // An entry opens its checkout when there is one, else its PR.
 import { git, Lru } from './util.mjs';
+import { prRefs } from './identity.mjs';
 import * as GH from './github.mjs';
 
 const cache = new WeakMap();
@@ -529,7 +530,7 @@ function prAtCut(cut, prs) {
 async function addCommitStack(root, kind, m, pr, repo, chain, stack, snapshot, refs, local, commitLists, fresh) {
   const trunk = chain.trunk;
   if (pr?.state === 'CLOSED' || (kind === 'local' && (!trunk || !m.branch || m.branch === 'HEAD' || m.branch === trunk))) return stack;
-  const namespace = kind === 'pr' && pr ? `refs/loupe/pr/${pr.number}/` : null;
+  const namespace = kind === 'pr' && pr ? prRefs(repo, pr.number) + '/' : null;
   const head = kind === 'pr'
     ? m.headFull || (namespace && (await read(root, ['rev-parse', '--verify', '--quiet', namespace + 'head'])).trim()) || pr?.headRefOid
     : refs.get(localPrefix + m.branch);
@@ -773,7 +774,7 @@ export async function stackFor(ws, { fresh = false, snapshot, meta = ws.meta, gi
   snapshot ||= await stackSnapshot(ws.gitDir);
   const { branch, headFull, trunk, base } = meta;
   const fetched = commits && ws.rec.kind === 'pr' && ws.rec.number
-    ? await read(ws.gitDir, ['for-each-ref', '--format=%(objectname)', `refs/loupe/pr/${ws.rec.number}/`]) : '';
+    ? await read(ws.gitDir, ['for-each-ref', '--format=%(objectname)', prRefs(`${ws.rec.owner}/${ws.rec.repo}`, ws.rec.number) + '/']) : '';
   const repo = github?.owner ? `${github.owner}/${github.repo}` : ws.rec.kind === 'pr' ? `${ws.rec.owner}/${ws.rec.repo}` : null;
   const key = JSON.stringify([snapshot.key, branch, headFull, trunk, base, fetched, github?.owner, github?.repo, stackFields(github?.pr), ws.rec.pr, stackGeneration(repo)]);
   let entries = cache.get(ws);
@@ -847,7 +848,7 @@ async function resolve(ws, snapshot, m, github, commits, fresh = {}) {
       if (trunkName) mergedPRs(repo, trunkName, fresh);
       else if (ws.rec.kind === 'pr' && g.pr?.baseRefName) {
         // When the fetched base is the trunk, its name is already in the PR. Start that read without repo settings.
-        const namespace = `refs/loupe/pr/${g.pr.number}/`;
+        const namespace = prRefs(repo, g.pr.number) + '/';
         read(gitDir, ['rev-parse', '--verify', '--quiet', namespace + 'trunk']).then((sha) => {
           if (sha.trim() && sha.trim() === g.pr?.baseRefOid) return mergedPRs(repo, g.pr.baseRefName, fresh);
         }).catch(() => {});

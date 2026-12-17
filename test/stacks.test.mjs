@@ -8,6 +8,8 @@ import vm from 'node:vm';
 import { execFileSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 
+import { prRefs, workspaceId } from '../src/identity.mjs';
+const namespace = (root, n) => prRefs('owner/' + path.basename(path.dirname(root)), n);
 const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'loupe-stack-')));
 after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 process.env.LOUPE_HOME = path.join(tmp, 'home');
@@ -520,7 +522,7 @@ for (const moved of ['head', 'base', 'target']) {
     const root = repo();
     cut(root, 'feat/a', 'main', 'first');
     const head = hash(root), base = hash(root, 'main');
-    const ns = 'refs/loupe/pr/101/';
+    const ns = namespace(root, 101) + '/';
     sh(root, 'push', '-q', 'origin', 'HEAD:refs/pull/101/head');
     sh(root, 'update-ref', ns + 'head', head);
     sh(root, 'update-ref', ns + 'base', base);
@@ -570,11 +572,14 @@ async function openPR(t, state) {
   const current = committedPR(clone, 101, 'topic');
   sh(clone, 'push', '-q', 'origin', 'topic:refs/pull/101/head');
   const gh = fixture(clone, { prs: state === 'new' ? [] : [current] }, current);
-  const key = `owner/${gh.repo}`.toLowerCase(), id = `pr-owner-${gh.repo.toLowerCase()}-101`;
+  const key = `owner/${gh.repo}`.toLowerCase(), id = workspaceId(gh);
+  const url = `https://github.com/${key}.git`;
+  sh(clone, 'config', `url.${path.join(path.dirname(clone), 'up')}.insteadOf`, url);
+  sh(clone, 'remote', 'set-url', 'origin', url);
   registry.data.clones[key] = { path: clone, remote: 'origin' }; // or findClone would search the real ~/Projects
   if (state !== 'new') {
     const refs = state === 'halfway' ? [['head', 'topic'], ['trunk', 'main']] : [['head', 'topic'], ['base', 'main'], ['trunk', 'main']];
-    for (const [name, ref] of refs) sh(clone, 'update-ref', `refs/loupe/pr/101/${name}`, ref);
+    for (const [name, ref] of refs) sh(clone, 'update-ref', `${namespace(clone, 101)}/${name}`, ref);
     const rec = { id, kind: 'pr', owner: 'owner', repo: gh.repo, number: 101, slug: `owner/${gh.repo}/pull/101`, clone, remote: 'origin', pr: { ...current, isCrossRepository: false } };
     if (state === 'fetched') {
       rec.worktree = path.join(path.dirname(clone), 'pr-worktree');
@@ -614,7 +619,7 @@ test('opening a PR whose earlier fetch stopped halfway fetches it again, and the
   const meta = await ws.ready(); // the page's own look, while the fetch runs
   assert.equal(meta?.baseFull, current.baseRefOid);
   await until(() => ws.rec.worktreeReady);
-  assert.equal(hash(ws.gitDir, 'refs/loupe/pr/101/base'), current.baseRefOid);
+  assert.equal(hash(ws.gitDir, namespace(ws.gitDir, 101) + '/base'), current.baseRefOid);
   assert.equal(hash(ws.root), current.headRefOid);
 });
 
@@ -622,12 +627,12 @@ test('opening a PR whose refs went while loupe held it fetches it again', async 
   const { ws, gh, current } = await openPR(t, 'fetched');
   await ws.ready();
   const clone = ws.rec.clone, ref = (r) => { try { return hash(clone, r); } catch { return null; } };
-  sh(clone, 'remote', 'set-url', 'origin', path.join(path.dirname(clone), 'up'));
-  for (const name of ['head', 'base', 'trunk']) sh(clone, 'update-ref', '-d', `refs/loupe/pr/101/${name}`);
+  sh(clone, 'remote', 'set-url', 'origin', `https://github.com/owner/${gh.repo.toLowerCase()}.git`);
+  for (const name of ['head', 'base', 'trunk']) sh(clone, 'update-ref', '-d', `${namespace(clone, 101)}/${name}`);
   await openTarget(`owner/${gh.repo}#101`);
-  await until(() => ref('refs/loupe/pr/101/base') && ws.status === 'ready');
-  assert.equal(ref('refs/loupe/pr/101/head'), current.headRefOid);
-  assert.equal(ref('refs/loupe/pr/101/base'), current.baseRefOid);
+  await until(() => ref(namespace(ws.gitDir, 101) + '/base') && ws.status === 'ready');
+  assert.equal(ref(namespace(ws.gitDir, 101) + '/head'), current.headRefOid);
+  assert.equal(ref(namespace(ws.gitDir, 101) + '/base'), current.baseRefOid);
   await ws.ready();
   await until(() => ws.rec.worktreeReady);
 });
@@ -790,7 +795,7 @@ test('a background PR refresh updates the stack range when only trunk advances',
   sh(root, 'branch', '-f', 'main', 'landed');
   fixture(root, { prs: [{ ...parent, baseRefOid: hash(root, 'main') }, current] }, current);
   await ws.fetchGithubNow();
-  assert.equal(hash(clone, 'refs/loupe/pr/2/trunk'), hash(root, 'main'));
+  assert.equal(hash(clone, namespace(clone, 2) + '/trunk'), hash(root, 'main'));
   assert.equal(ws.meta.headFull, current.headRefOid);
   assert.equal(ws.meta.baseFull, current.baseRefOid);
   assert.equal(ws.range('stack').old, hash(root, 'main'));
@@ -960,7 +965,7 @@ test('a PR workspace gets whole-stack scope only when there is a PR under its fe
   cut(root, 'parent', 'origin/main', 'parent'); cut(root, 'child', 'parent', 'child');
   const current = pr(2, 'child', 'parent');
   const gh = fixture(root, { prs: [pr(1, 'parent', 'main'), current] }, current);
-  for (const [name, ref] of [['head', 'child'], ['base', 'parent'], ['trunk', 'origin/main']]) sh(root, 'update-ref', 'refs/loupe/pr/2/' + name, ref);
+  for (const [name, ref] of [['head', 'child'], ['base', 'parent'], ['trunk', 'origin/main']]) sh(root, 'update-ref', namespace(root, 2) + '/' + name, ref);
   const ws = new Workspace({ ...gh, kind: 'pr', clone: root, id: 'pr-scope' });
   ws.github = gh;
   await ws.sync();
@@ -1325,7 +1330,7 @@ test('a PR whose record cannot tell a fork, with GitHub failing, takes what the 
   const parent = committedPR(root, 1, 'parent'), child = committedPR(root, 2, 'child', 'parent');
   const grandchild = committedPR(root, 3, 'grandchild', 'child');
   const clone = fetchedPR(root, child, 'parent');
-  for (const ref of ['refs/loupe/pr/2/trunk', 'refs/remotes/origin/main']) sh(clone, 'update-ref', '-d', ref); // only its head and base
+  for (const ref of [namespace(clone, 2) + '/trunk', 'refs/remotes/origin/main']) sh(clone, 'update-ref', '-d', ref); // only its head and base
   const gh = fixture(root, { prs: [parent, { ...child, isCrossRepository: false }, grandchild], viewError: true }, child);
   const ws = new Workspace({ id: gh.repo + '-listed', kind: 'pr', owner: gh.owner, repo: gh.repo, number: 2, clone, pr: child });
   await ws.ready();
@@ -1677,7 +1682,7 @@ test('a PR stack based on a release branch starts its whole-stack diff at the re
   sh(root, 'update-ref', 'refs/remotes/origin/release', 'release');
   const current = pr(2, 'child', 'parent');
   const gh = fixture(root, { prs: [pr(1, 'parent', 'release'), current] }, current);
-  for (const [name, ref] of [['head', 'child'], ['base', 'parent'], ['trunk', 'origin/main']]) sh(root, 'update-ref', 'refs/loupe/pr/2/' + name, ref);
+  for (const [name, ref] of [['head', 'child'], ['base', 'parent'], ['trunk', 'origin/main']]) sh(root, 'update-ref', namespace(root, 2) + '/' + name, ref);
   const ws = new Workspace({ ...gh, kind: 'pr', clone: root, id: 'release-scope' });
   await ws.sync();
   assert.equal(ws.meta.trunkMergeBase, null);
@@ -1692,7 +1697,7 @@ test('a PR stack based on a release branch starts its whole-stack diff at the re
 function fetchedPR(root, current, base = 'main') {
   const bare = path.join(path.dirname(root), 'review.git');
   sh(root, 'init', '-q', '--bare', bare);
-  const refs = `refs/loupe/pr/${current.number}`;
+  const refs = namespace(root, current.number);
   sh(root, 'push', '-q', bare, `main:refs/remotes/origin/main`,
     `${current.headRefName}:${refs}/head`, `${base}:${refs}/base`, `main:${refs}/trunk`);
   return bare;
@@ -1754,7 +1759,7 @@ test('implicit children include a fork, siblings and a grandchild whose objects 
 
   const leftBare = path.join(path.dirname(root), 'fork-review.git');
   sh(root, 'init', '-q', '--bare', leftBare);
-  sh(root, 'push', '-q', leftBare, 'main:refs/remotes/origin/main', 'left:refs/loupe/pr/2/head');
+  sh(root, 'push', '-q', leftBare, 'main:refs/remotes/origin/main', 'left:' + namespace(root, 2) + '/head');
   assert.deepEqual(numbers(await stackFor(prWorkspace(leftBare, { ...gh, pr: left }))), [1, 2, 4]);
 });
 
@@ -2118,4 +2123,26 @@ test('commit lists keep one head per PR and evict old repositories', async () =>
   assert.equal(histories.get(7).head, '199');
   assert.equal(commitReads.size, 32);
   assert.ok(!commitReads.has(0));
+});
+
+test('identities separate ambiguous names and a cached remote must still name the repository', async () => {
+  const { matchesRemote, close } = await import('../src/workspaces.mjs');
+  const a = { kind: 'pr', owner: 'acme-team', repo: 'widgets', number: 7 };
+  const b = { ...a, owner: 'acme', repo: 'team-widgets' };
+  assert.notEqual(workspaceId(a), workspaceId(b));
+  assert.notEqual(prRefs('acme-team/widgets', 7), prRefs('acme/team-widgets', 7));
+  const root = repo(), other = repo();
+  const one = await openTarget(root);
+  one.review.data.chats.push('private');
+  one.review.save(true);
+  await close(one.id);
+  const two = await openTarget(other);
+  assert.notEqual(two.id, one.id);
+  assert.deepEqual(two.review.data.chats, []);
+  assert.deepEqual((await openTarget(root)).review.data.chats, ['private']);
+  sh(root, 'remote', 'set-url', 'origin', 'git@github.com:acme/widgets.git');
+  assert.equal(await matchesRemote(root, 'origin', 'acme/widgets'), true);
+  sh(root, 'remote', 'set-url', 'origin', 'https://mirror.invalid/github.com/acme/widgets.git');
+  assert.equal(await matchesRemote(root, 'origin', 'acme/widgets'), false);
+  assert.equal(GH.githubRepoOf('https://mirror.invalid/github.com/acme/widgets.git'), null);
 });

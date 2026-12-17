@@ -9,6 +9,8 @@ import { git, gitOk, run, JsonFile, Lru, slug, isSha, safeRel, single, serial } 
 import { WORKTREE, revParse, commitsBetween, changedFiles, fileHunks, rangePatches, readAt, lineCount, related, kindOf, reviewLines } from './git.mjs';
 import { goplsFor } from './lsp.mjs';
 import * as GH from './github.mjs';
+import { githubRepoOf } from './github.mjs';
+import { workspaceId, prRefs } from './identity.mjs';
 import { expireStackReads, localParent, localTrunk, onStackReadsChanged, stackFor, stackSnapshot } from './stacks.mjs';
 import { fileNoteKey } from '../web/js/file-notes.js';
 
@@ -50,11 +52,6 @@ export function parseTarget(input, cwd = HOME) {
   return { kind: 'local', path: p };
 }
 
-// owner/repo of a remote on github.com itself: https://, ssh:// or git:// (a user and port allowed), or user@github.com:
-function githubRepoOf(url) {
-  const m = /^(?:(?:https?|ssh|git):\/\/(?:[^@/]+@)?(?:www\.)?github\.com(?::\d+)?\/|(?:[^@/:]+@)?github\.com:)([\w.-]+)\/([\w.-]+?)(?:\.git)?\/?$/i.exec(String(url || '').trim());
-  return m ? { owner: m[1], repo: m[2] } : null;
-}
 // A path's real spelling: on a case-insensitive disk realpathSync keeps the caller's case, the native call does not.
 const realPath = (p) => { try { return fs.realpathSync.native(p); } catch { return p; } };
 
@@ -141,10 +138,15 @@ export async function unblock(input, cwd) {
 }
 
 // A clone of owner/repo on this machine: a main checkout (not a linked worktree) whose remote points at it.
+export async function matchesRemote(dir, remote, key) {
+  const url = await git(dir, ['config', '--get', 'remote.' + remote + '.url']).catch(() => '');
+  const r = githubRepoOf(url);
+  return !!r && `${r.owner}/${r.repo}`.toLowerCase() === key;
+}
 async function findClone(owner, repo) {
   const key = `${owner}/${repo}`.toLowerCase();
   const known = registry.data.clones[key];
-  if (known && fs.existsSync(path.join(known.path, '.git'))) return known;
+  if (known && fs.existsSync(path.join(known.path, '.git')) && await matchesRemote(known.path, known.remote, key)) return known;
   const candidates = [];
   // each root, its folders, and their folders (~/Projects/team/repo), skipping hidden ones and the insides of clones
   const kids = (dir) => { try { return fs.readdirSync(dir, { withFileTypes: true }).filter((d) => d.isDirectory() && !d.name.startsWith('.') && d.name !== 'node_modules').map((d) => path.join(dir, d.name)); } catch { return []; } };
@@ -157,6 +159,7 @@ async function findClone(owner, repo) {
     try { if (!fs.statSync(path.join(dir, '.git')).isDirectory()) continue; } catch { continue; }
     const remotes = await git(dir, ['remote', '-v']).catch(() => '');
     for (const line of remotes.split('\n')) {
+      if (!line.endsWith('(fetch)')) continue;
       const [name, url] = line.split(/\s+/);
       const r = githubRepoOf(url);
       if (r && `${r.owner}/${r.repo}`.toLowerCase() === key) {
@@ -178,6 +181,7 @@ async function cloneRepo(owner, repo, progress) {
     await run(BIN.git, ['clone', '--filter=blob:none', '--no-checkout', `https://github.com/${owner}/${repo}.git`, dir], { timeout: 15 * 60 * 1000 });
   }
   const key = `${owner}/${repo}`.toLowerCase();
+  if (!await matchesRemote(dir, 'origin', key)) throw new Error('the cached clone has a different origin');
   registry.data.clones[key] = { path: dir, remote: 'origin' };
   registry.save();
   return registry.data.clones[key];
@@ -197,8 +201,9 @@ export async function openTarget(input, cwd, opts = {}) {
   if (t.kind === 'pr') {
     const hit = blockedBy(null, [`${t.owner}/${t.repo}`.toLowerCase()]);
     if (hit) throw new Blocked(`${t.owner}/${t.repo}`, hit);
-    const id = `pr-${slug(t.owner)}-${slug(t.repo)}-${t.number}`;
-    let rec = registry.data.workspaces.find((w) => w.id === id);
+    const key = workspaceId(t);
+    let rec = registry.data.workspaces.find((w) => w.kind === 'pr' && workspaceId(w) === key);
+    const id = rec?.id || registry.data.legacyIds?.[key] || key;
     if (!rec) {
       rec = { id, kind: 'pr', owner: t.owner, repo: t.repo, number: t.number, slug: `${t.owner}/${t.repo}/pull/${t.number}`, createdAt: Date.now() };
       registry.data.workspaces.push(rec);
@@ -217,7 +222,7 @@ export async function openTarget(input, cwd, opts = {}) {
   const dir = fs.statSync(t.path).isDirectory() ? t.path : path.dirname(t.path);
   const top = (await git(dir, ['rev-parse', '--show-toplevel']).catch(() => '')).trim();
   if (!top) throw new Error(`${t.path} is not inside a git repository`);
-  const root = fs.realpathSync(top);
+  const root = fs.realpathSync.native(top);
   const hit = await checkoutBlocked(root);
   if (hit) throw new Blocked(root, hit);
   let rec = registry.data.workspaces.find((w) => w.kind === 'local' && w.root === root);
@@ -225,7 +230,8 @@ export async function openTarget(input, cwd, opts = {}) {
     const base = slug(path.basename(root));
     let name = base, k = 2;
     while (registry.data.workspaces.some((w) => w.slug === `local/${name}`)) name = `${base}-${k++}`;
-    rec = { id: `local-${name}`, kind: 'local', root, slug: `local/${name}`, createdAt: Date.now() };
+    const key = workspaceId({ kind: 'local', root });
+    rec = { id: registry.data.legacyIds?.[key] || key, kind: 'local', root, slug: `local/${name}`, createdAt: Date.now() };
     registry.data.workspaces.push(rec);
   }
   if (typeof opts.base === 'string' && opts.base.trim()) rec.base = opts.base.trim();
@@ -255,8 +261,11 @@ export async function close(id) {
   if (ws.rec.kind === 'pr' && ws.rec.worktree && ws.rec.clone) {
     await git(ws.rec.clone, ['worktree', 'remove', '--force', ws.rec.worktree]).catch(() => fs.rmSync(ws.rec.worktree, { recursive: true, force: true }));
     await git(ws.rec.clone, ['worktree', 'prune']).catch(() => {});
-    for (const r of ['head', 'base', 'trunk']) await git(ws.rec.clone, ['update-ref', '-d', `refs/loupe/pr/${ws.rec.number}/${r}`]).catch(() => {});
+    for (const r of ['head', 'base', 'trunk']) await git(ws.rec.clone, ['update-ref', '-d', `${ws.prRefs}/${r}`]).catch(() => {});
   }
+  // Keep old registered workspaces reachable after closing, without guessing who owns an orphaned slug.
+  const key = workspaceId(ws.rec);
+  if (id !== key) (registry.data.legacyIds ||= {})[key] = id;
   live.delete(id);
   registry.data.workspaces = registry.data.workspaces.filter((w) => w.id !== id);
   if (registry.data.last === id) registry.data.last = registry.data.workspaces.toSorted((a, b) => (b.openedAt || 0) - (a.openedAt || 0))[0]?.id || null;
@@ -297,6 +306,7 @@ export class Workspace {
     this.watch = null;
   }
   get id() { return this.rec.id; }
+  get prRefs() { return prRefs(`${this.rec.owner}/${this.rec.repo}`, this.rec.number); }
   get url() { return '/' + this.rec.slug; }
   // Where Claude and gopls read files: the checkout, or the PR's worktree (null until it exists).
   get root() { return this.rec.kind === 'local' ? this.rec.root : this.rec.worktreeReady ? this.rec.worktree : null; }
@@ -373,7 +383,7 @@ export class Workspace {
   async prRefsHere() {
     const { clone, number } = this.rec;
     if (this.rec.kind !== 'pr' || !clone) return false;
-    const has = (name) => gitOk(clone, ['rev-parse', '--verify', '--quiet', `refs/loupe/pr/${number}/${name}`]);
+    const has = (name) => gitOk(clone, ['rev-parse', '--verify', '--quiet', `${this.prRefs}/${name}`]);
     return (await Promise.all([has('head'), has('base')])).every(Boolean);
   }
 
@@ -406,8 +416,8 @@ export class Workspace {
         const cloneP = findClone(owner, repo).then((c) => c || cloneRepo(owner, repo, (t) => this.setProgress(t)));
         const early = cloneP.then(async (clone) => {
           const def = (await git(clone.path, ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD']).catch(() => '')).trim().replace(/^[^/]+\//, '') || null;
-          const refs = [`+refs/pull/${number}/head:refs/loupe/pr/${number}/head`];
-          if (def) refs.push(`+refs/heads/${def}:refs/loupe/pr/${number}/trunk`);
+          const refs = [`+refs/pull/${number}/head:${this.prRefs}/head`];
+          if (def) refs.push(`+refs/heads/${def}:${this.prRefs}/trunk`);
           await git(clone.path, ['fetch', '--no-tags', '--quiet', clone.remote || 'origin', ...refs], { timeout: 10 * 60 * 1000 });
           return { def };
         }).catch(() => null);
@@ -432,17 +442,17 @@ export class Workspace {
   }
   async fetchPr(early = null, pr = this.rec.pr) {
     const { number } = this.rec;
-    this.setProgress(`Fetching #${number} into ${path.basename(this.rec.clone)} (refs/loupe/pr/${number}, nothing checked out)…`);
+    this.setProgress(`Fetching #${number} into ${path.basename(this.rec.clone)} (${this.prRefs}, nothing checked out)…`);
     // The head and the default branch were fetched while GitHub answered: a PR into the default branch only needs its
     // base pointed at that, and a stacked one fetches its base alone.
     if (early) {
-      if (early.def && early.def === pr.baseRefName) return git(this.rec.clone, ['update-ref', `refs/loupe/pr/${number}/base`, `refs/loupe/pr/${number}/trunk`]);
-      return git(this.rec.clone, ['fetch', '--no-tags', '--quiet', this.rec.remote || 'origin', `+refs/heads/${pr.baseRefName}:refs/loupe/pr/${number}/base`], { timeout: 10 * 60 * 1000 });
+      if (early.def && early.def === pr.baseRefName) return git(this.rec.clone, ['update-ref', `${this.prRefs}/base`, `${this.prRefs}/trunk`]);
+      return git(this.rec.clone, ['fetch', '--no-tags', '--quiet', this.rec.remote || 'origin', `+refs/heads/${pr.baseRefName}:${this.prRefs}/base`], { timeout: 10 * 60 * 1000 });
     }
     // A PR on another PR (a stack) also gets the trunk, so "the whole stack" can be read.
     const def = (await GH.mergeSettings(this.rec.owner, this.rec.repo))?.defaultBranchRef?.name;
-    const refs = [`+refs/pull/${number}/head:refs/loupe/pr/${number}/head`, `+refs/heads/${pr.baseRefName}:refs/loupe/pr/${number}/base`];
-    if (def) refs.push(`+refs/heads/${def}:refs/loupe/pr/${number}/trunk`);
+    const refs = [`+refs/pull/${number}/head:${this.prRefs}/head`, `+refs/heads/${pr.baseRefName}:${this.prRefs}/base`];
+    if (def) refs.push(`+refs/heads/${def}:${this.prRefs}/trunk`);
     await git(this.rec.clone, ['fetch', '--atomic', '--no-tags', '--quiet', this.rec.remote || 'origin', ...refs], { timeout: 10 * 60 * 1000 });
   }
   // The default branch's tip, asked alongside the PR's own reads instead of after them (a git ls-remote is a second or
@@ -487,7 +497,7 @@ export class Workspace {
       // Fetch objects first, then publish the complete comparison in one ref transaction.
       await git(clone, ['fetch', '--no-tags', '--quiet', '--refmap=', remote, ...missing], { timeout: 10 * 60 * 1000 });
     }
-    const input = Object.entries(refs).map(([name, oid]) => `update refs/loupe/pr/${number}/${name} ${oid}\n`).join('');
+    const input = Object.entries(refs).map(([name, oid]) => `update ${this.prRefs}/${name} ${oid}\n`).join('');
     await git(clone, ['update-ref', '--stdin'], { input });
   }
   async worktreeAtHead() {
@@ -620,7 +630,7 @@ export class Workspace {
           const moved = pr.baseRefName !== m.base || pr.headRefName !== m.branch
             || (pr.headRefOid && pr.headRefOid !== m.headFull) || (pr.baseRefOid && pr.baseRefOid !== m.baseFull);
           const trunk = await this.prTrunkTip(pr, early);
-          if (moved || (trunk && trunk !== await revParse(this.gitDir, `refs/loupe/pr/${number}/trunk`).catch(() => ''))) {
+          if (moved || (trunk && trunk !== await revParse(this.gitDir, `${this.prRefs}/trunk`).catch(() => ''))) {
             await this.prepareAgain(pr, trunk);
           } else {
             // (a record from before isCrossRepository was kept gets it here: a PR's stack is read from its record first)
@@ -674,13 +684,12 @@ export class Workspace {
       let head, branch, base, baseSha, mergeBase = null, trunk = null, parent, prBase;
       if (this.rec.kind === 'pr') {
         if (!this.rec.clone) return null;
-        const n = this.rec.number;
-        head = await revParse(g, `refs/loupe/pr/${n}/head`);
+        head = await revParse(g, `${this.prRefs}/head`);
         if (before && head !== before.headFull) this.rec.worktreeReady = false;
-        baseSha = await revParse(g, `refs/loupe/pr/${n}/base`);
+        baseSha = await revParse(g, `${this.prRefs}/base`);
         base = this.rec.pr.baseRefName; branch = this.rec.pr.headRefName;
         mergeBase = (await git(g, ['merge-base', baseSha, head]).catch(() => '')).trim() || null;
-        trunk = (await gitOk(g, ['rev-parse', '--verify', '--quiet', `refs/loupe/pr/${n}/trunk`])) ? `refs/loupe/pr/${n}/trunk` : null;
+        trunk = (await gitOk(g, ['rev-parse', '--verify', '--quiet', `${this.prRefs}/trunk`])) ? `${this.prRefs}/trunk` : null;
       } else {
         if (!this.localRootExists()) throw new Error(this.progress);
         if (this.status === 'error' && !watch?.fs) watch?.attach();
