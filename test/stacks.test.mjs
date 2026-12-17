@@ -2103,3 +2103,19 @@ test('a refresh requests only unseen PR heads, in parallel batches, and reuses t
   assert.deepEqual(numbers(await stackFor(ws, { fresh: true })), numbers(result));
   assert.equal(commitQueries(gh).length, 3);
 });
+
+test('commit lists keep one head per PR and evict old repositories', async () => {
+  const { Lru } = await import('../src/util.mjs');
+  const src = fs.readFileSync(new URL('../src/stacks.mjs', import.meta.url), 'utf8');
+  const code = src.slice(src.indexOf('const commitPRLimit'), src.indexOf('function startCommitLists'));
+  const { rememberCommits, commitReads } = vm.runInNewContext(code + '({ rememberCommits, commitReads })', { Lru, isOid: () => true });
+  const histories = new Map();
+  for (let i = 0; i < 200; i++) {
+    rememberCommits(histories, { number: 7, headRefOid: String(i), commits: { nodes: [] } });
+    commitReads.set(i, {});
+  }
+  assert.equal(histories.size, 1);
+  assert.equal(histories.get(7).head, '199');
+  assert.equal(commitReads.size, 32);
+  assert.ok(!commitReads.has(0));
+});

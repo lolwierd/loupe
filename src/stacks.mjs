@@ -3,7 +3,7 @@
 //   2. PRs based on each other, which can branch;
 //   3. commits off the trunk, including local branch creation records.
 // An entry opens its checkout when there is one, else its PR.
-import { git } from './util.mjs';
+import { git, Lru } from './util.mjs';
 import * as GH from './github.mjs';
 
 const cache = new WeakMap();
@@ -450,7 +450,8 @@ function prGraph(repo, open, trunk, fresh) {
 const commitPRLimit = 250;
 const commitBatchSize = 25;
 const commitFields = 'number headRefOid commits(last: 100) { nodes { commit { oid } } }';
-const commitReads = new Map();
+// A review desk only needs recent repositories, and one history per PR in each.
+const commitReads = new Lru(32);
 
 function commitQuery(repo, fields) {
   const [owner, name] = repo.split('/');
@@ -464,14 +465,14 @@ function commitQuery(repo, fields) {
 const commitKey = (number, oid) => number + ':' + oid;
 function rememberCommits(histories, p) {
   if (isOid(p?.headRefOid) && Array.isArray(p.commits?.nodes)) {
-    histories.set(commitKey(p.number, p.headRefOid), p.commits.nodes.map((n) => n?.commit?.oid).filter(Boolean).reverse());
+    histories.set(p.number, { head: p.headRefOid, commits: p.commits.nodes.map((n) => n?.commit?.oid).filter(Boolean).reverse() });
   }
 }
 
 function startCommitLists(repo) {
   let reads = commitReads.get(repo);
   if (reads) return reads;
-  reads = { histories: new Map(), pending: new Map() };
+  reads = { histories: new Lru(commitPRLimit * 2), pending: new Map() };
   commitReads.set(repo, reads);
   // On a cold read, the PR numbers arrive too late for a second trip. Read both ends of the same ordered
   // connection in one query alongside the open list. Together they cover up to 200 open PRs.
@@ -487,7 +488,7 @@ function startCommitLists(repo) {
   });
   reads.bootstrap.then((covered) => {
     reads.bootstrap = null;
-    if (!covered) commitReads.delete(repo);
+    if (!covered && commitReads.get(repo) === reads) commitReads.delete(repo);
   });
   return reads;
 }
@@ -496,7 +497,7 @@ async function openCommitLists(repo, reads, bootstrap, missing) {
   if (!missing.size) return new Map();
   const covered = await bootstrap;
   const { histories, pending } = reads;
-  const unknown = [...missing].filter(([n, oid]) => !histories.has(commitKey(n, oid))
+  const unknown = [...missing].filter(([n, oid]) => histories.get(n)?.head !== oid
     && !covered?.has(n) && !pending.has(commitKey(n, oid)));
   // One failed trip is enough. Likewise, if a head moved while we read it, try on the next read.
   if (!bootstrap || covered) {
@@ -514,7 +515,7 @@ async function openCommitLists(repo, reads, bootstrap, missing) {
     }
   }
   await Promise.all(new Set([...missing].map(([n, oid]) => pending.get(commitKey(n, oid))).filter(Boolean)));
-  return new Map([...missing].map(([n, oid]) => [n, histories.get(commitKey(n, oid))]));
+  return new Map([...missing].map(([n, oid]) => [n, histories.get(n)?.head === oid ? histories.get(n).commits : undefined]));
 }
 
 const isOid = (oid) => /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(oid);
