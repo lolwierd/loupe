@@ -1,4 +1,5 @@
 import { fileURLToPath } from 'node:url';
+import { toolEnv, codexPermissions } from './isolation.mjs';
 import { Codex } from '@openai/codex-sdk';
 import { z } from 'zod';
 
@@ -8,29 +9,26 @@ const BASE = {
   shell_environment_policy: { inherit: 'core' },
 };
 const codexPath = fileURLToPath(new URL('./codex-exec.sh', import.meta.url));
-const client = new Codex({ codexPathOverride: codexPath, config: BASE });
-// a chat's turn that may use loupe's guide tools: its own client, told where the daemon answers them for this turn
-// only (a token URL; Codex itself connects, not the commands it runs, which still have no network)
-const clientWith = (mcp) => (mcp ? new Codex({ codexPathOverride: codexPath, config: { ...BASE, mcp_servers: { loupe: { url: mcp, default_tools_approval_mode: "approve" } } } }) : client); // loupe's own tools: no approval to wait for
+// The named permission profile supplies both the write roots and the read exclusions. A legacy
+// --sandbox flag would replace it, including on a resumed thread.
+function clientWith(mcp, write) {
+  const config = mcp ? { ...BASE, mcp_servers: { loupe: { url: mcp, default_tools_approval_mode: 'approve' } } } : BASE;
+  return new Codex({ codexPathOverride: codexPath, env: toolEnv('CODEX_HOME', 'LOUPE_CODEX'), config, configOverrides: codexPermissions(write) });
+}
 
 // write: a chat in your checkout ({ root, extra }), which edits and runs commands in the workspace-write sandbox (the
 // checkout and the extra folders writable: its git directory, Go's build cache; no network); else read-only
 function openThread(root, { model, effort }, id, write = null, mcp = null) {
   if (!root) throw new Error("the PR's worktree is still being made; try again in a moment");
   const options = {
-    // The read-only sandbox denies writes and shell networking. The never policy blocks escalation.
-    // Also disable the workspace-write network setting and the separate web-search tool.
-    sandboxMode: write ? 'workspace-write' : 'read-only',
-    ...(write?.extra?.length ? { additionalDirectories: write.extra } : {}),
     approvalPolicy: 'never',
-    networkAccessEnabled: false,
     webSearchMode: 'disabled',
     workingDirectory: root,
     model,
     // Both Codex models use the same low through max effort names as Loupe.
     modelReasoningEffort: effort,
   };
-  const c = clientWith(mcp);
+  const c = clientWith(mcp, write);
   return id ? c.resumeThread(id, options) : c.startThread(options);
 }
 

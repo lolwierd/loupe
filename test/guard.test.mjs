@@ -116,3 +116,25 @@ test('the running installation and checkouts containing it stay read-only', () =
     assert.equal(editRoot({ root, rec: { kind: 'local' } }, { kind: 'chat' }), null);
   }
 });
+
+test('model commands and the Git tool share secret exclusions and no ambient credentials', async () => {
+  const { toolEnv, denyRead, gitSandbox } = await import('../src/isolation.mjs');
+  const before = process.env.MYSQL_PWD;
+  process.env.MYSQL_PWD = 'private';
+  try {
+    assert.equal(toolEnv().MYSQL_PWD, undefined);
+    const read = guardFor([os.homedir()]);
+    assert.ok(read('Read', { file_path: path.join(os.homedir(), '.ssh/key') }));
+    const sandbox = gitSandbox('git', ['status']);
+    if (process.platform !== 'darwin') return assert.equal(sandbox, null);
+    assert.equal(sandbox.env.MYSQL_PWD, undefined);
+    assert.equal(sandbox.env.GIT_NO_LAZY_FETCH, '1');
+    assert.equal(sandbox.env.GIT_ALLOW_PROTOCOL, '');
+    for (const secret of denyRead) assert.ok(sandbox.args[1].includes(JSON.stringify(secret)));
+    const { runGit } = await import('../src/claude.mjs');
+    assert.match(await runGit(import.meta.dirname, ['rev-parse', 'HEAD']), /^[a-f0-9]{40}/);
+  } finally {
+    if (before === undefined) delete process.env.MYSQL_PWD;
+    else process.env.MYSQL_PWD = before;
+  }
+});

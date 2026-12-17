@@ -14,6 +14,7 @@ import { execFile } from 'node:child_process';
 import { query, createSdkMcpServer, tool, listSessions } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
 import * as codex from './codex.mjs';
+import { toolEnv, denyRead, secretPath, gitSandbox } from './isolation.mjs';
 import { ROOT, BIN, GO_ROOTS, GO_CACHE, MODELS, EFFORTS, DEFAULTS, STATE_DIR, PORT, HOME as HOME_DIR, modelKind, codexDefault, currentModel } from './config.mjs';
 import { registry, contentKey, totalsOf, settings } from './workspaces.mjs';
 import { git, uid } from './util.mjs';
@@ -29,7 +30,7 @@ export { normalizeGuide };
 // a model still offered, or the newest of its line (the list moves on as providers ship); else the default
 const pickModel = (m, d = DEFAULTS.model) => currentModel(m) || (modelKind(m) === 'codex' ? codexDefault() : d);
 const pickEffort = (e, d = DEFAULTS.effort) => (EFFORTS.includes(e) ? e : d);
-const ENV = { ...process.env, ENABLE_CLAUDEAI_MCP_SERVERS: 'false', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1' };
+const ENV = { ...toolEnv(), ENABLE_CLAUDEAI_MCP_SERVERS: 'false', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1' };
 
 // ------------------------------------------------------------------ the read-only git tool
 const GIT_SUBCOMMANDS = new Set(['diff', 'show', 'log', 'blame', 'grep', 'ls-files', 'ls-tree', 'rev-parse', 'merge-base', 'cat-file', 'shortlog', 'rev-list', 'describe', 'name-rev', 'range-diff', 'whatchanged']);
@@ -58,13 +59,13 @@ export function gitArgsProblem(args) {
   }
   return null;
 }
-function runGit(cwd, args) {
+export function runGit(cwd, args) {
   const sub = args[0];
   const argv = ['--no-pager', '--literal-pathspecs', sub, ...(['diff', 'show', 'log', 'whatchanged'].includes(sub) ? ['--no-ext-diff', '--no-textconv'] : []), ...args.slice(1)];
   return new Promise((resolve) => {
-    const env = { ...process.env, GIT_PAGER: 'cat', PAGER: 'cat', GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0' };
-    delete env.GIT_EXTERNAL_DIFF;
-    execFile(BIN.git, argv, { cwd, env, timeout: 30000, maxBuffer: 32 * 1024 * 1024 }, (err, stdout, stderr) => {
+    const sandbox = gitSandbox(BIN.git, argv);
+    if (!sandbox) return resolve('The read-only Git sandbox is unavailable on this platform.');
+    execFile(sandbox.command, sandbox.args, { cwd, env: sandbox.env, timeout: 30000, maxBuffer: 32 * 1024 * 1024 }, (err, stdout, stderr) => {
       let out = String(stdout || '');
       if (err && !out) out = `git exited ${err.code ?? ''}: ${String(stderr || err.message).slice(0, 2000)}`;
       if (out.length > 80000) out = out.slice(0, 80000) + `\n… cut at 80,000 of ${out.length} characters; narrow the command (a path, -n, -L).`;
@@ -94,16 +95,10 @@ export function editRoot(ws, conv) {
 // Go's build cache; and what they may never read
 async function sandboxFor(root) {
   const common = await git(root, ['rev-parse', '--path-format=absolute', '--git-common-dir']).then((s) => s.trim()).catch(() => '');
-  const secrets = ['.ssh', '.aws', '.gnupg', '.netrc', '.git-credentials', '.config/gh', '.config/gcloud', '.docker', '.kube', '.npmrc', '.pypirc', '.codex']
-    .map((p) => path.join(HOME_DIR, p));
-  // the daemon's environment reaches every command: a variable that looks like a secret is withheld from them
-  // (a URL or DSN too: they carry passwords, as in DATABASE_URL)
-  const envVars = Object.keys(process.env).filter((k) => /TOKEN|SECRET|PASSW|CREDENTIAL|API_?KEY|PRIVATE|SESSION|^AWS_|_KEY$|_AUTH$|_URL$|_URI$|_DSN$|DATABASE|CONN|PROXY/i.test(k)).map((name) => ({ name, mode: 'deny' }));
   return {
     enabled: true, failIfUnavailable: true, autoAllowBashIfSandboxed: true, allowUnsandboxedCommands: false,
-    ...(envVars.length ? { credentials: { envVars } } : {}),
     network: { allowedDomains: [], allowLocalBinding: true }, // tests may listen on localhost; nothing goes out
-    filesystem: { allowWrite: [common, GO_CACHE].map((p) => p && real(p)).filter((p) => p && !overlapsInstallation(p) && !(p === root || p.startsWith(root + path.sep))), denyRead: secrets },
+    filesystem: { allowWrite: [common, GO_CACHE].map((p) => p && real(p)).filter((p) => p && !overlapsInstallation(p) && !(p === root || p.startsWith(root + path.sep))), denyRead },
   };
 }
 
@@ -116,7 +111,7 @@ export function guardFor(roots, write = null) {
     const abs = path.resolve(roots[0], String(p));
     let real = abs;
     try { real = fs.realpathSync(abs); } catch { /* not there yet: judge the path as written */ }
-    return [...roots, ...GO_ROOTS].some((r) => real === r || real.startsWith(r + path.sep));
+    return !secretPath(real) && [...roots, ...GO_ROOTS].some((r) => real === r || real.startsWith(r + path.sep));
   };
   // a file to write: absolute, inside the checkout once every symlink on the way is followed (a new file is judged by
   // the real path of the nearest folder that exists), and not inside its .git
@@ -135,7 +130,7 @@ export function guardFor(roots, write = null) {
     const base = real(dir);
     if (!base) return false;
     const full = path.join(base, ...rest);
-    return full.startsWith(write + path.sep) && !full.slice(write.length + 1).split(path.sep).some((s) => s.toLowerCase() === '.git');
+    return !secretPath(full) && full.startsWith(write + path.sep) && !full.slice(write.length + 1).split(path.sep).some((s) => s.toLowerCase() === '.git');
   };
   return (name, input = {}) => {
     if (name === 'mcp__loupe__list_threads' || name === 'mcp__loupe__read_thread') return null;
@@ -321,7 +316,7 @@ function baseOptions(ws, { model, effort, roots, abort, append, resume, fork, cw
     tools: write ? ['Read', 'Grep', 'Glob', 'Edit', 'Write', 'NotebookEdit', 'Bash', 'TodoWrite', 'Task'] : ['Read', 'Grep', 'Glob'],
     disallowedTools: write ? ['WebFetch', 'WebSearch', 'AskUserQuestion', 'EnterPlanMode', 'ExitPlanMode'] : ['Bash', 'Edit', 'Write', 'NotebookEdit', 'MultiEdit', 'WebFetch', 'WebSearch', 'Task', 'Agent'],
     permissionMode: write ? 'acceptEdits' : 'default',
-    ...(sandbox ? { sandbox } : {}),
+    sandbox: sandbox || { enabled: true, failIfUnavailable: true, allowUnsandboxedCommands: false, filesystem: { denyRead } },
     settingSources: [],
     mcpServers: { loupe: loupeServer(ws, conv, { guide, abort }) },
     strictMcpConfig: true,

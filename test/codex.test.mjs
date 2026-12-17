@@ -19,7 +19,7 @@ const argv = process.argv.slice(2);
 const stdin = fs.readFileSync(0, 'utf8');
 const schemaAt = argv.indexOf('--output-schema');
 const schema = schemaAt < 0 ? null : JSON.parse(fs.readFileSync(argv[schemaAt + 1], 'utf8'));
-fs.appendFileSync(process.env.FAKE_CODEX_CALLS, JSON.stringify({ argv, stdin, schema }) + '\\n');
+fs.appendFileSync(${JSON.stringify(callsFile)}, JSON.stringify({ argv, stdin, schema, leaked: process.env.MYSQL_PWD }) + '\\n');
 const emit = (type, fields = {}) => console.log(JSON.stringify({ type, ...fields }));
 const msg = (type, text) => emit(type, { item: { id: 'answer', type: 'agent_message', text } });
 const done = () => emit('turn.completed', { usage: { input_tokens: 23, cached_input_tokens: 3, output_tokens: 7 } });
@@ -31,7 +31,7 @@ if (stdin.trimEnd().endsWith('simulate turn failure')) {
   msg('item.updated', 'Unfinished');
 } else if (schema?.properties.notes) {
   const paths = schema.properties.notes.items.properties.path.enum;
-  const wait = fs.existsSync(process.env.FAKE_CODEX_CALLS + '.slow-notes');
+  const wait = fs.existsSync(${JSON.stringify(callsFile)} + '.slow-notes');
   setTimeout(() => {
     msg('item.completed', JSON.stringify({ notes: paths.filter((p) => !p.endsWith('omitted.js')).map((path) => ({ path, note: 'Handles requests.' })) }));
     done();
@@ -46,9 +46,9 @@ if (stdin.trimEnd().endsWith('simulate turn failure')) {
     : stdin.includes('Write the pull request')
       ? { title: 'Add a check', body: 'Checks the value.' }
       : { subject: 'Add a check', body: '' };
-  if (fs.existsSync(process.env.FAKE_CODEX_CALLS + '.invalid')) delete out.subject;
+  if (fs.existsSync(${JSON.stringify(callsFile)} + '.invalid')) delete out.subject;
   msg('item.completed', JSON.stringify(out));
-  if (!fs.existsSync(process.env.FAKE_CODEX_CALLS + '.truncated')) done();
+  if (!fs.existsSync(${JSON.stringify(callsFile)} + '.truncated')) done();
 } else {
   const item = { id: 'cmd', type: 'command_execution', command: 'git diff', aggregated_output: '', status: 'in_progress' };
   emit('item.started', { item });
@@ -108,7 +108,7 @@ before(async () => {
   daemon = spawn(process.execPath, ['bin/loupe.mjs', 'serve', '--no-80', '--no-mdns'], {
     cwd: new URL('..', import.meta.url),
     env: { ...process.env, CODEX_HOME: path.join(temp, 'codex-home'), LOUPE_MODELS: 'fixed', LOUPE_HOME: path.join(temp, 'state'), LOUPE_PORT: String(port), LOUPE_GH: '/usr/bin/false',
-      LOUPE_CODEX: binary, LOUPE_CLAUDE: '/usr/bin/false', FAKE_CODEX_CALLS: callsFile },
+      LOUPE_CODEX: binary, LOUPE_CLAUDE: '/usr/bin/false', MYSQL_PWD: 'withheld' },
     stdio: ['ignore', 'ignore', 'pipe'],
   });
   daemon.stderr.on('data', (chunk) => { daemonLog += chunk; });
@@ -194,12 +194,16 @@ test('Codex streams a line answer, resumes its thread, and refuses cross-kind re
 
 function assertInvocation(call, model, effort, sandbox = 'read-only') {
   const value = (flag) => call.argv[call.argv.indexOf(flag) + 1];
-  assert.equal(value('--sandbox'), sandbox);
+  assert.equal(call.leaked, undefined);
+  assert.equal(call.argv.includes('--sandbox'), false);
+  const policy = call.argv.find((s) => s.startsWith('permissions.loupe.filesystem='));
+  assert.ok(policy.includes('":workspace_roots"="' + (sandbox === 'workspace-write' ? 'write' : 'read') + '"'));
+  for (const name of ['.aws', '.ssh', '.codex', '.claude']) assert.ok(policy.includes('/' + name + '"="deny"'));
   assert.equal(value('--cd'), root);
   assert.equal(value('--model'), model);
   for (const flag of ['--ignore-user-config', '--ignore-rules']) assert.ok(call.argv.includes(flag), flag);
   assert.equal(call.argv.includes('--ephemeral'), !!call.schema);
-  for (const config of [`model_reasoning_effort="${effort}"`, 'approval_policy="never"', 'sandbox_workspace_write.network_access=false',
+  for (const config of [`model_reasoning_effort="${effort}"`, 'approval_policy="never"', 'default_permissions="loupe"', 'permissions.loupe.network.enabled=false',
     'web_search="disabled"', 'features.hooks=false', 'features.plugins=false', 'features.apps=false', 'features.shell_snapshot=false']) {
     assert.equal(call.argv[call.argv.indexOf(config) - 1], '--config', config);
   }
@@ -263,7 +267,7 @@ test('Codex structured output can use the Git directory before the worktree is r
   `;
   const output = execFileSync(process.execPath, ['--input-type=module', '-e', script, root], {
     cwd: new URL('..', import.meta.url),
-    env: { ...process.env, LOUPE_CODEX: path.join(temp, 'fake-codex.cjs'), FAKE_CODEX_CALLS: callsFile },
+    env: { ...process.env, LOUPE_CODEX: path.join(temp, 'fake-codex.cjs'), MYSQL_PWD: 'withheld' },
   });
   assert.deepEqual(JSON.parse(output), { subject: 'Add a check', body: '' });
   assertInvocation(calls().at(-1), 'gpt-6.2-sol', 'low');
