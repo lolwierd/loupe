@@ -284,7 +284,7 @@ async function readInbox() {
   if (review !== null && mine !== null && assigned !== null) {
     const shape = inboxShape(value);
     if (me && shape + me !== keptShape) {
-      try { INBOX.data = { ...inboxCache, who: me }; INBOX.flush(); keptShape = shape + me; } catch { /* a full disk: kept in memory only */ }
+      try { INBOX.data = { ...inboxCache, who: me }; INBOX.save(true); keptShape = shape + me; } catch { /* a full disk: kept in memory only */ }
     }
     if ([...served].some((x) => x !== shape)) { served.clear(); for (const fn of inboxWatchers) { try { fn(); } catch { /* a watcher's own trouble */ } } }
   }

@@ -33,20 +33,40 @@ export class JsonFile {
   constructor(file, initial) {
     this.file = file;
     this.timer = null;
-    try { this.data = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { this.data = typeof initial === 'function' ? initial() : structuredClone(initial); }
+    this.dirty = false;
+    try { this.data = JSON.parse(fs.readFileSync(file, 'utf8')); }
+    catch (e) {
+      if (e.code !== 'ENOENT') throw new Error(`cannot read ${file}: ${e.message}`, { cause: e });
+      this.data = typeof initial === 'function' ? initial() : structuredClone(initial);
+    }
   }
   save(now = false) {
+    if (this.retired) return;
+    this.dirty = true;
     clearTimeout(this.timer);
     if (now) return this.flush();
-    this.timer = setTimeout(() => this.flush(), 250);
+    this.schedule(250);
+  }
+  schedule(ms) {
+    this.timer = setTimeout(() => {
+      try { this.flush(); }
+      catch (e) {
+        console.error(`could not save ${this.file}: ${e.message}`);
+        this.schedule(Math.min(ms * 4, 60000));
+      }
+    }, ms);
+    if (ms > 250) this.timer.unref();
   }
   flush() {
     clearTimeout(this.timer); this.timer = null;
+    if (!this.dirty || this.retired) return;
     fs.mkdirSync(path.dirname(this.file), { recursive: true });
     const tmp = `${this.file}.${process.pid}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(this.data, null, 1));
     fs.renameSync(tmp, this.file);
+    this.dirty = false;
   }
+  retire() { this.flush(); this.retired = true; }
 }
 
 // A small least-recently-used map, so caches of diffs, files and tokens stay bounded.
