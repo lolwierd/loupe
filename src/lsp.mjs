@@ -27,9 +27,13 @@ class Lsp {
   start() {
     if (this.proc) return this.ready;
     const p = spawn(BIN.gopls, [], { cwd: this.root, stdio: ['pipe', 'pipe', 'pipe'] });
+    servers.set(this.root, this);
     this.proc = p; this.state = 'starting';
+    const failed = (error) => { if (this.proc === p) this.stop(error); };
+    for (const stream of [p, p.stdin, p.stdout, p.stderr]) stream.on('error', failed);
     let buf = Buffer.alloc(0);
     p.stdout.on('data', (chunk) => {
+      if (this.proc !== p) return;
       buf = Buffer.concat([buf, chunk]);
       for (;;) {
         const he = buf.indexOf('\r\n\r\n');
@@ -41,6 +45,7 @@ class Lsp {
         buf = buf.subarray(he + 4 + len);
         if (msg.id !== undefined && !msg.method) {
           const w = this.pending.get(msg.id); this.pending.delete(msg.id);
+          clearTimeout(w?.timer);
           if (w) msg.error ? w.reject(new Error(msg.error.message)) : w.resolve(msg.result);
         } else if (msg.id !== undefined && msg.method) {
           this.write({ jsonrpc: '2.0', id: msg.id, result: msg.method === 'workspace/configuration' ? (msg.params?.items || []).map(() => ({})) : null });
@@ -48,45 +53,40 @@ class Lsp {
       }
     });
     p.stderr.on('data', () => {});
-    p.on('exit', (code) => {
-      if (this.proc !== p) return; // stopped already, and a newer gopls may be running: stop() let this one go
-      this.proc = null; this.state = code ? `exited (${code})` : 'idle';
-      this.ended();
-    });
+    p.on('exit', () => failed(new Error('gopls exited')));
     const root = pathToFileURL(this.root).href;
     this.ready = this.request('initialize', {
       processId: process.pid, rootUri: root, workspaceFolders: [{ uri: root, name: path.basename(this.root) }],
       capabilities: { textDocument: { hover: { contentFormat: ['markdown', 'plaintext'] }, definition: {}, references: {} }, workspace: { workspaceFolders: true, configuration: true } },
     }).then(() => {
+      if (this.proc !== p) throw new Error('gopls stopped');
       this.write({ jsonrpc: '2.0', method: 'initialized', params: {} });
       this.state = 'loading';
       // A symbol search waits for the workspace to load: its answer means hover and ⌘-click are ready.
       this.request('workspace/symbol', { query: 'loupeWarmupNoSuchSymbol' }).then(() => { if (this.state === 'loading') this.state = 'ready'; }, () => {});
-    });
+    }).catch((e) => { failed(e); throw e; });
     this.touch();
     return this.ready;
   }
   // What a gopls held ends with it: its requests fail and its open files close, so the next one starts clean.
-  ended() {
-    for (const w of this.pending.values()) w.reject(new Error('gopls exited'));
-    this.pending.clear(); this.openCount.clear();
-  }
-  stop() {
+  stop(error = new Error('gopls exited')) {
     const p = this.proc;
     clearTimeout(this.idle);
-    if (!p) return;
-    this.proc = null; this.state = 'idle';
-    this.ended(); // at once: a hover between the kill and the exit starts a new gopls, which the old exit must not touch
-    p.kill();
+    if (servers.get(this.root) === this) servers.delete(this.root);
+    this.proc = null; this.ready = null; this.state = 'idle';
+    for (const w of this.pending.values()) { clearTimeout(w.timer); w.reject(error); }
+    this.pending.clear(); this.openCount.clear();
+    if (p && p.exitCode === null && !p.signalCode) p.kill();
   }
   touch() { clearTimeout(this.idle); this.idle = setTimeout(() => this.stop(), IDLE_MS); this.idle.unref?.(); }
   write(o) { if (!this.proc) return; const s = JSON.stringify(o); this.proc.stdin.write(`Content-Length: ${Buffer.byteLength(s)}\r\n\r\n${s}`); }
   request(method, params) {
     return new Promise((resolve, reject) => {
       const id = ++this.id;
-      this.pending.set(id, { resolve, reject });
+      const timer = setTimeout(() => { if (this.pending.delete(id)) reject(new Error('gopls took too long')); }, 30000);
+      timer.unref?.();
+      this.pending.set(id, { resolve, reject, timer });
       this.write({ jsonrpc: '2.0', id, method, params });
-      setTimeout(() => { if (this.pending.delete(id)) reject(new Error('gopls took too long')); }, 30000).unref?.();
     });
   }
   changed(paths) {

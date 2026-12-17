@@ -7,6 +7,7 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'loupe-lsp-')));
+process.env.LOUPE_HOME = path.join(tmp, 'state');
 const log = path.join(tmp, 'spawns');
 process.env.LOUPE_GOPLS = path.join(tmp, 'gopls');
 process.env.FAKE_GOPLS_LOG = log;
@@ -52,4 +53,26 @@ test('a gopls started while the stopped one is still exiting is not taken down b
   await delay(500); // the old one exits
   assert.ok(await g.at('textDocument/hover', 'a.go', 1, 0));
   assert.equal(spawns(), 2, 'the old exit dropped the new gopls, and a third had to start cold');
+});
+
+test('failed starts and broken pipes evict the server and a retry starts clean', async () => {
+  const { BIN } = await import('../src/config.mjs');
+  const root = path.join(tmp, 'retry');
+  fs.mkdirSync(root);
+  fs.writeFileSync(path.join(root, 'go.mod'), 'module m\n');
+  const bin = BIN.gopls;
+  BIN.gopls = path.join(tmp, 'missing');
+  const missing = goplsFor(root);
+  try { await assert.rejects(missing.start(), /ENOENT/); } finally { BIN.gopls = bin; }
+  assert.equal(missing.pending.size, 0);
+  const broken = goplsFor(root);
+  assert.notEqual(missing, broken);
+  const start = broken.start();
+  broken.proc.stdin.emit('error', new Error('broken pipe'));
+  await assert.rejects(start, /broken pipe/);
+  assert.equal(broken.proc, null);
+  const retry = goplsFor(root);
+  assert.notEqual(broken, retry);
+  try { await retry.start(); } finally { retry.stop(); }
+  assert.equal(retry.pending.size, 0);
 });
