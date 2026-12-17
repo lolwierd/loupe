@@ -89,8 +89,10 @@ export async function reviewThreads(owner, repo, number) {
     if (after) argv.push('-f', `after=${after}`);
     const d = await ghJson(argv);
     const t = d.data?.repository?.pullRequest?.reviewThreads;
-    if (!t) break;
+    if (d.errors?.length || !Array.isArray(t?.nodes) || typeof t.pageInfo?.hasNextPage !== 'boolean')
+      throw new Error(d.errors?.[0]?.message || 'GitHub did not return the review threads');
     for (const n of t.nodes) {
+      if (!Array.isArray(n?.comments?.nodes)) throw new Error('GitHub returned an incomplete review thread');
       out.push({
         id: n.id, resolved: n.isResolved, outdated: n.isOutdated, canResolve: n.viewerCanResolve, canUnresolve: n.viewerCanUnresolve, canReply: n.viewerCanReply,
         path: n.path, line: n.line ?? n.originalLine, startLine: n.startLine ?? n.originalStartLine, side: n.diffSide === 'LEFT' ? 'old' : 'new',
@@ -99,6 +101,7 @@ export async function reviewThreads(owner, repo, number) {
       });
     }
     if (!t.pageInfo.hasNextPage) break;
+    if (!t.pageInfo.endCursor || page === 9) throw new Error('Could not read all review threads');
     after = t.pageInfo.endCursor;
   }
   return out;

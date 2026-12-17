@@ -32,7 +32,7 @@ if (args[0] === 'api' && args[1] === 'user') out = login;
 else if (args[0] === 'pr' && args[1] === 'list') out = branches[option('--head')] ? [{ number: branches[option('--head')], state: 'OPEN', headRefOid: 'a'.repeat(40), updatedAt: '2026-01-01T00:00:00Z', headRepositoryOwner: { login: 'o' }, isCrossRepository: false }] : [];
 else if (args[0] === 'pr' && args[1] === 'view') out = { number: Number(args[2]), title: 'pr ' + args[2], body: '', author: { login: 'them' }, state: 'OPEN', url: 'https://github.com/o/r/pull/' + args[2],
   baseRefName: 'main', headRefName: heads[args[2]] || 'topic', headRefOid: 'a'.repeat(40), baseRefOid: 'b'.repeat(40), reviews: [], comments: [], latestReviews: [], reviewRequests: [], statusCheckRollup: [], labels: [], assignees: [] };
-else if (args[1] === 'graphql' && field('query').includes('reviewThreads')) out = { data: { repository: { pullRequest: { reviewThreads: none } } } };
+else if (args[1] === 'graphql' && field('query').includes('reviewThreads')) out = fs.existsSync(here('threads-error')) ? { errors: [{ message: 'discussion unavailable' }] } : { data: { repository: { pullRequest: { reviewThreads: none } } } };
 else if (args[1] === 'graphql' && field('query').includes('states:PENDING')) out = { data: { viewer: { login: 'me' }, repository: { pullRequest: { id: 'PR_7', headRefOid: 'a'.repeat(40), baseRefName: 'main', state: 'OPEN', latestOpinionatedReviews: { nodes: [] }, reviews: none } } } };
 else if (args[1] === 'graphql' && field('query').includes('search(')) {
   let n = fs.readFileSync(here('inbox'), 'utf8').trim();
@@ -204,4 +204,39 @@ test("a checkout's page reads the checkout once as it opens, and a request with 
   await ws.ready();
   fs.writeFileSync(path.join(root, 'new'), 'work');
   assert.equal((await ws.ready()).dirty, 1);
+});
+
+test('cached PR refs are ready only after a successful comparison, and a failed open can retry', async () => {
+  const ws = pr(12);
+  ws.rec.pr = {};
+  ws.github = {};
+  ws.prRefsHere = ws.worktreeAtHead = async () => true;
+  ws.sync = async () => { throw new Error('bad ref'); };
+  await assert.rejects(ws.ready(), /bad ref/);
+  assert.equal(ws.status, 'error');
+  assert.equal(ws.progress, 'bad ref');
+  ws.sync = async () => (ws.meta = { headFull: 'a'.repeat(40) });
+  await ws.ready();
+  assert.equal(ws.status, 'ready');
+  assert.equal(ws.progress, '');
+});
+
+test('a partial GitHub failure keeps discussions until a successful refresh', async () => {
+  const ws = pr(7);
+  const previous = await ws.fetchGithub(true);
+  previous.threads.push({ id: 'known', comments: [] });
+  const flag = path.join(tmp, 'threads-error');
+  fs.writeFileSync(flag, '');
+  try {
+    const stale = await ws.fetchGithub(true);
+    assert.equal(stale.threads[0].id, 'known');
+    assert.equal(stale.threadsStale.since, previous.at);
+    assert.match(stale.threadsStale.error, /discussion unavailable/);
+    const other = await pr(9).fetchGithub(true);
+    assert.deepEqual(other.threads, []);
+    assert.equal(other.threadsStale.since, null);
+  } finally { fs.unlinkSync(flag); }
+  const refreshed = await ws.fetchGithub(true);
+  assert.deepEqual(refreshed.threads, []);
+  assert.equal(refreshed.threadsStale, null);
 });

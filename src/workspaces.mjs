@@ -366,17 +366,29 @@ export class Workspace {
       }
       if (this.meta && this.status === 'ready') return this.meta;
       if (this.rec.pr && await this.prRefsHere()) {
-        this.status = 'ready';
-        await this.sync(true);
+        await this.syncPr();
         this.rec.worktreeReady = await this.worktreeAtHead();
         this.meta.root = this.root; // the sync above read readiness from the last run
+        this.status = 'ready';
+        if (this.progress) this.setProgress('');
         if (!this.rec.worktreeReady) this.ensureWorktree().catch(() => {});
         if (!this.clients.size && !this.github) this.fetchGithubComments().catch(() => {});
         return this.meta;
       }
       await this.prepare();
       return this.meta;
+    }).catch((e) => {
+      if (this.status !== 'error' || this.progress !== e.message) {
+        this.status = 'error';
+        this.setProgress(e.message);
+      }
+      throw e;
     });
+  }
+
+  async syncPr() {
+    const meta = await this.sync(true);
+    if (!meta?.headFull) throw new Error('Could not read the pull request head');
   }
 
   // The refs a PR's diff is read from, both there. A fetch that stopped halfway leaves the head without its base.
@@ -428,9 +440,9 @@ export class Workspace {
         this.rec.clone = clone.path; this.rec.remote = clone.remote;
         registry.save();
         await this.fetchPr(await early);
+        await this.syncPr();
         this.status = 'ready';
         this.setProgress('');
-        await this.sync(true);
         this.ensureWorktree().catch((e) => this.setProgress(`Worktree failed: ${e.message}`));
         if (!this.clients.size) this.fetchGithubComments().catch(() => {});
       } catch (e) {
@@ -606,7 +618,14 @@ export class Workspace {
         return this.github;
       }
       const early = this.rec.kind === 'pr' && this.status === 'ready' && this.meta ? this.trunkEarly() : null;
-      const [pr, threads, pending] = await Promise.all([GH.pullRequest(owner, repo, number), GH.reviewThreads(owner, repo, number).catch(() => []), GH.pendingReview(owner, repo, number).catch((e) => ({ error: e.message }))]);
+      const [pr, discussion, pending] = await Promise.all([GH.pullRequest(owner, repo, number),
+        GH.reviewThreads(owner, repo, number).then((threads) => ({ threads }), (e) => ({ error: e.message || 'GitHub did not return the review threads' })),
+        GH.pendingReview(owner, repo, number).catch((e) => ({ error: e.message }))]);
+      // Never replace known discussions with an empty list on a partial outage, or borrow another PR's.
+      const last = this.github;
+      const same = last?.owner === owner && last.repo === repo && last.number === number;
+      const threads = discussion.threads || (same ? [...last.threads] : []);
+      const threadsStale = discussion.error ? { error: discussion.error, since: same ? (last.threadsStale ? last.threadsStale.since : last.at) : null } : null;
       // Your pending review's comments are threads too: the ones GitHub already lists as threads are marked pending
       // there; any it does not list yet are added, on the new side at their line.
       const listed = new Set(threads.flatMap((t) => t.comments.map((c) => c.id)));
@@ -621,7 +640,7 @@ export class Workspace {
       // queued behind this one, brings the rest.
       if ((this.ghWrites || 0) !== writes && this.github?.pr) return this.github;
       if (switched()) return this.github || { at: 0, pr: null, threads: [] };
-      this.github = { at: Date.now(), pr, threads, images, owner, repo, number, repoFull: `${owner}/${repo}`, pending: pending?.review || null, pendingError: pending?.error, prId: pending?.prId || null };
+      this.github = { at: Date.now(), pr, threads, threadsStale, images, owner, repo, number, repoFull: `${owner}/${repo}`, pending: pending?.review || null, pendingError: pending?.error, prId: pending?.prId || null };
       // A checkout's base follows its PR's base, once GitHub has said what that is.
       if (this.rec.kind === 'local' && this.meta && pr.headRefName === this.meta.branch) this.sync().catch(() => {});
       if (this.rec.kind === 'pr') {

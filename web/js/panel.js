@@ -262,13 +262,17 @@ function checksHTML() {
   return `<details class="sect" id="checks" data-pref="checksOpen" ${pref.get('checksOpen', false) ? 'open' : ''}><summary class="sh">CHECKS<span class="n">${[c.fail && `${c.fail} failing`, c.run && `${c.run} running`, `${c.pass} passed`, c.skip && `${c.skip} skipped`].filter(Boolean).join(' · ')}</span></summary>` +
     `<div class="clist">${list.map((k) => `<a class="citem" ${k.url ? `href="${esc(k.url)}" target="_blank" rel="noopener"` : ''}><span>${glyph[k.kind]}</span><span class="x">${esc(k.workflow ? `${k.workflow} / ${k.name}` : k.name)}</span><span class="s">${esc(k.state)}</span></a>`).join('')}</div></details>`;
 }
+function threadWarning() {
+  const stale = S.github?.threadsStale;
+  return stale ? `<div class="err">GitHub threads ${stale.since ? 'last read ' + ago(stale.since) : 'unavailable'}. ${esc(stale.error)}</div>` : '';
+}
 function conversationHTML() {
   const p = gh();
   if (!p) return S.github?.error ? `<div class="sect"><div class="sh">ON GITHUB</div><div class="err">${esc(S.github.error)}</div></div>` : '';
   const badge = { APPROVED: pill('ok', 'approved'), CHANGES_REQUESTED: pill('danger', 'requested changes'), COMMENTED: pill('', 'reviewed'), DISMISSED: pill('', 'dismissed') };
   const items = p.timeline.map((t) => `<div class="card tl"><div class="mmeta">${avatar(t.author)}<span class="who">${esc(t.author)}</span>${t.kind === 'review' ? badge[t.state] || '' : ''}<span class="t">${ago(Date.parse(t.at))}</span><span class="sp"></span>${t.url ? `<a class="link" href="${esc(t.url)}" target="_blank" rel="noopener" title="On GitHub">${I.ext}</a>` : ''}</div>${t.body?.trim() ? `<div class="md">${md(t.body)}</div>` : ''}</div>`).join('');
   const canComment = p.state === 'OPEN' || p.state === 'CLOSED';
-  return `<div class="sect"><div class="sh">CONVERSATION<span class="n">${p.timeline.length}</span><span class="sp"></span><button class="icon sm" data-act="ghrefresh" title="Read GitHub again" aria-label="Read GitHub again">${I.refresh}</button></div>${items || '<div class="faint">No comments yet.</div>'}` +
+  return `<div class="sect"><div class="sh">CONVERSATION<span class="n">${p.timeline.length}</span><span class="sp"></span><button class="icon sm" data-act="ghrefresh" title="Read GitHub again" aria-label="Read GitHub again">${I.refresh}</button></div>${threadWarning()}${items || '<div class="faint">No comments yet.</div>'}` +
     (canComment ? `<div class="composer" id="commentbox"><textarea rows="2" placeholder="Comment on #${p.number}…" aria-label="Comment on the pull request">${esc(S.commentDraft || '')}</textarea><div class="row"><span class="hint">posted on GitHub as ${esc(p.viewer || 'you')}</span><span class="sp"></span><button class="btn sm primary" data-act="ghcomment">Comment <kbd>⌘↵</kbd></button></div></div>` : '') + `</div>`;
 }
 // The cut is measured at the width the description was drawn at; when the panel opens or is dragged to another width,
@@ -542,8 +546,8 @@ function renderReview(body) {
   const counts = { open: S.review.threads.filter(live).length + ghAll.filter((x) => !x.resolved).length, resolved: S.review.threads.filter((t) => !live(t)).length + ghAll.filter((x) => x.resolved).length };
   body.innerHTML = `<div class="pane"><div class="sect"><div class="bar"><span class="seg"><button data-act="nshow" data-v="open" aria-pressed="${show === 'open'}">Open ${counts.open}</button><button data-act="nshow" data-v="resolved" aria-pressed="${show === 'resolved'}">Resolved ${counts.resolved}</button></span><span class="sp"></span>` +
     `<button class="link" data-act="markshide" title="${S.marksHidden ? 'Show the marks in the code' : 'Hide the marks in the code; the gutter ticks stay'} (m)">${S.marksHidden ? 'Show in code' : 'Hide in code'}</button>` +
-    `</div>` +
-    (ths.length ? `<div>${ths.map(markRow).join('')}</div>` : gh.length ? '' : `<div class="empty"><p>${show === 'resolved' ? 'Nothing resolved yet.' : 'No open marks.'}</p><p>Select lines (drag the <b>+</b> or click line numbers), then <kbd>a</kbd> to ask about them.</p></div>`) + `</div>` +
+    `</div>` + threadWarning() +
+    (ths.length ? `<div>${ths.map(markRow).join('')}</div>` : gh.length || S.github?.threadsStale ? '' : `<div class="empty"><p>${show === 'resolved' ? 'Nothing resolved yet.' : 'No open marks.'}</p><p>Select lines (drag the <b>+</b> or click line numbers), then <kbd>a</kbd> to ask about them.</p></div>`) + `</div>` +
     githubThreadsHTML(show) + `</div>`;
 }
 
