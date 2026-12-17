@@ -23,13 +23,14 @@ if (process.argv.slice(2).some((a) => a.startsWith('repos/') && a.endsWith('/rev
 const values = Object.fromEntries(process.argv.slice(2).filter(a => a.includes('=')).map(a => [a.slice(0, a.indexOf('=')), a.slice(a.indexOf('=') + 1)]));
 const page = (nodes, endCursor = null) => ({ nodes, pageInfo: { hasNextPage: !!endCursor, endCursor } });
 const c = (id) => ({ id, body: id, path: 'file', originalLine: 2, outdated: true });
-if (process.argv[3] === 'user') { console.log('me'); process.exit(0); }
+if (process.argv[3] === 'user') { console.log(fs.existsSync(${JSON.stringify(holds)}) ? JSON.parse(fs.readFileSync(${JSON.stringify(holds)})).viewer : 'me'); process.exit(0); }
+if (process.argv[3]?.includes('/stacks?')) { console.log('[]'); process.exit(0); }
 if (process.argv[2] === 'pr' && process.argv[3] === 'list') { console.log('[]'); process.exit(0); }
 let data;
 if (values.ref) data = { repository: { ref: { target: { oid: 'unreviewed' } } } };
 if (values.query?.includes('reviews(first:') && fs.existsSync(${JSON.stringify(holds)})) {
   const h = JSON.parse(fs.readFileSync(${JSON.stringify(holds)}, 'utf8'));
-  const mine = h.review && { id: h.review.id, viewerDidAuthor: true, body: h.review.body || '', comments: page((h.review.comments || []).map((x) => ({ id: x.nodeId, databaseId: x.id, body: x.body, path: x.path, line: x.line, outdated: !!x.outdated }))) };
+  const mine = h.review && { id: h.review.id, viewerDidAuthor: true, body: h.review.body || '', commit: { oid: 'head' in h.review ? h.review.head : h.head }, comments: page((h.review.comments || []).map((x) => ({ id: x.nodeId, databaseId: x.id, body: x.body, path: x.path, line: x.line, outdated: !!x.outdated }))) };
   // your latest approval, then (newer) a comment-only review: the approval is still the verdict
   const opinions = h.verdict ? [{ author: { login: 'me' }, state: 'APPROVED', submittedAt: '2026-11-27T00:00:00Z', commit: { oid: h.verdict } }, { author: { login: 'someone' }, state: 'CHANGES_REQUESTED', submittedAt: '2026-11-27T01:00:00Z', commit: { oid: h.verdict } }] : [];
   data = { viewer: { login: h.viewer }, repository: { pullRequest: { id: 'PR', headRefOid: h.head, baseRefName: h.base, state: h.state, latestOpinionatedReviews: { nodes: opinions }, reviews: page(mine ? [mine] : []) } } };
@@ -241,9 +242,21 @@ test('an approval keeps its verdict with the head it was given on, and a comment
   assert.equal(saved, 1);
 });
 
-test('a pending review submitted as an approval keeps the commit GitHub gave it, not the head at the time', async () => {
+test('a verdict refuses a pending review with an older or unverifiable commit', async () => {
   const ws = workspace();
-  ws.github.pending = { id: 'begun-earlier', comments: [] }; // begun on an older commit
+  ws.github.pending = { ...draft, head: 'head' };
+  const { guard } = await ACTIONS.review.preview(ws, approval);
+  for (const head of ['older', null]) {
+    ghHolds({ review: { ...draft, head } });
+    await assert.rejects(ACTIONS.review.run(ws, approval, guard), /pending review is not on the displayed commit/);
+  }
+  ws.github.pending.head = 'older';
+  await assert.rejects(ACTIONS.review.preview(ws, approval), /pending review is not on the displayed commit/);
+});
+
+test('a submitted draft records the commit in the response even if it differs from the preflight', async () => {
+  const ws = workspace();
+  ws.github.pending = { id: 'begun-earlier', comments: [] }; // the response names an older commit
   ghHolds({ review: ws.github.pending });
   ws.review = { data: {}, save() {} };
   const { guard } = await ACTIONS.review.preview(ws, approval);
@@ -425,7 +438,20 @@ test('push sends the confirmed object even if its branch advances, and PR creati
   ws.github = { repoFull: 'acme/repo' };
   const payload = { title: 'Topic', base: 'main' };
   const pv = await ACTIONS.openpr.preview(ws, payload);
+  assert.equal(pv.guard.viewer, 'me');
+  ghHolds({ viewer: 'other' });
+  await assert.rejects(ACTIONS.openpr.run(ws, payload, pv.guard), /account changed/);
+  ghHolds();
   await assert.rejects(ACTIONS.openpr.run(ws, payload, pv.guard), /could not confirm acme\/repo:topic/);
   const last = JSON.parse(fs.readFileSync(log, 'utf8').trim().split('\n').at(-1));
   assert.ok(last.includes('ref=refs/heads/topic') && last.includes('o=acme'));
+});
+
+test('linking a stack rechecks the account shown in the preview', async () => {
+  const ws = workspace(), payload = { stackNumber: 1, pr: 2 };
+  ws.github.repoFull = 'owner/repo';
+  const { guard } = await ACTIONS.stacklink.preview(ws, payload);
+  assert.equal(guard.viewer, 'me');
+  ghHolds({ viewer: 'other' });
+  await assert.rejects(ACTIONS.stacklink.run(ws, payload, guard), /account/);
 });

@@ -153,7 +153,7 @@ export async function imageProxies(owner, repo, number, texts, known = {}) {
 const DRAFT_COMMENTS = 'pageInfo{hasNextPage endCursor} nodes{id databaseId body path line startLine originalLine originalStartLine outdated createdAt author{login}}';
 const PENDING = `query($o:String!,$r:String!,$n:Int!,$after:String){viewer{login} repository(owner:$o,name:$r){pullRequest(number:$n){id headRefOid baseRefName baseRefOid state
   latestOpinionatedReviews(first:100){nodes{author{login} state submittedAt commit{oid}}}
-  reviews(first:20,states:PENDING,after:$after){pageInfo{hasNextPage endCursor} nodes{id viewerDidAuthor body
+  reviews(first:20,states:PENDING,after:$after){pageInfo{hasNextPage endCursor} nodes{id viewerDidAuthor body commit{oid}
     comments(first:100){${DRAFT_COMMENTS}}}}}}}`;
 const MORE_DRAFT_COMMENTS = `query($id:ID!,$after:String!){node(id:$id){... on PullRequestReview{
   comments(first:100,after:$after){${DRAFT_COMMENTS}}}}}`;
@@ -192,7 +192,7 @@ export async function pendingReview(owner, repo, number) {
     if (d.errors?.length) throw new Error('GitHub did not return pending comments');
     page = d.data?.node?.comments;
   }
-  return { ...about, review: { id: review.id, body: review.body || '', comments } };
+  return { ...about, review: { id: review.id, head: review.commit?.oid || null, body: review.body || '', comments } };
 }
 
 // The pull request behind a local branch, if one is open (or the newest closed one).

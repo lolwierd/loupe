@@ -86,6 +86,9 @@ async function freshReviewTarget(ws, guard) {
   // (new commits on main) changes nothing you read.
   if (guard.base && fresh.base && fresh.base !== guard.base) throw moved('the PR\'s base branch changed since the preview: look again');
   if ('review' in guard && (guard.review ?? null) !== (fresh.review?.id ?? null)) throw moved('your pending review changed on GitHub since the preview: look at it again');
+  // Submitting an existing review cannot specify a commit. GitHub uses the one the draft began on.
+  if (guard.event && guard.event !== 'COMMENT' && fresh.review && fresh.review.head !== guard.head)
+    throw moved('the pending review is not on the displayed commit: check the draft on GitHub');
   if ('pendingBody' in guard && guard.pendingBody !== (fresh.review?.body || '')) throw moved('your pending summary changed on GitHub: look again');
   if ('comments' in guard && guard.comments !== seenComments(fresh.review?.comments)) throw moved('your pending review\'s comments changed on GitHub since the preview: look at them again');
   if (guard.event && guard.event !== 'COMMENT' && fresh.viewerReview?.head === guard.head && fresh.viewerReview?.event === guard.event) {
@@ -121,6 +124,7 @@ const review = {
     if (!ws.github?.pr || ws.github.number !== t.number) throw fail('this would now go to another PR: look again'); // a branch switch meanwhile
     if (ws.github.pendingError) throw fail('GitHub could not confirm your pending review: try again');
     const pend = ws.github.pending;
+    if (event !== 'COMMENT' && pend?.head && pend.head !== head) throw fail('the pending review is not on the displayed commit: check the draft on GitHub');
     if (pendingBody !== undefined && pendingBody !== (pend?.body || '')) throw fail('your pending summary changed on GitHub: reopen the review');
     const comments = pend?.comments || [];
     if (event !== 'APPROVE' && !body.trim() && !comments.length) throw fail(`GitHub needs a summary for ${EVENTS[event]}: write one above`, 400);
@@ -144,8 +148,7 @@ const review = {
     const pv = await this.preview(ws, payload);
     if (pv.guard.head !== guard.head || pv.guard.viewer !== guard.viewer || pv.guard.pendingBody !== guard.pendingBody || pv.guard.summary !== guard.summary || pv.guard.event !== guard.event || pv.guard.comments !== guard.comments || pv.guard.review !== guard.review) throw fail('your review changed since the preview (a comment added or removed): look again, then submit');
     const body = payload.body?.trim() || null;
-    // head: the commit GitHub gave the review. A review sent here is on the head the preview pinned; a pending one is on
-    // the commit it began on, which only GitHub's answer says (none, if it does not: then no verdict is kept)
+    // Only record the verdict on the commit GitHub actually reports for a submitted draft.
     let url = t.pr.url, head = guard.review ? null : guard.head;
     if (guard.review) {
       const d = await gql(SUBMIT, { review: guard.review, event: payload.event, body });
@@ -488,6 +491,11 @@ async function openPrsFor(owner, repo, branch) {
   const list = JSON.parse(await gh(['pr', 'list', '--repo', `${owner}/${repo}`, '--head', branch, '--state', 'open', '--limit', '100', '--json', 'number,isCrossRepository,headRepositoryOwner']) || '[]');
   return list.filter((p) => !p.isCrossRepository && (!p.headRepositoryOwner?.login || p.headRepositoryOwner.login.toLowerCase() === owner.toLowerCase()));
 }
+async function githubAccount() {
+  const viewer = await GH.viewer().catch(() => '');
+  if (!viewer) throw fail('GitHub could not confirm the signed-in account');
+  return viewer;
+}
 const openpr = {
   modal: true,
   async preview(ws, { title = '', body = '', base = '', draft = true }) {
@@ -500,9 +508,10 @@ const openpr = {
     if (!title.trim()) throw fail('write a title', 400);
     const into = String(base || st.base).replace(/^origin\//, '').trim();
     if (!into || into.startsWith('-') || into === ws.meta?.baseFull) throw fail('name the base branch', 400);
+    const viewer = await githubAccount();
     return {
-      title: `Open a ${draft ? 'draft ' : ''}pull request on ${st.repo}`, where: `from ${st.branch} into ${into}, as you on GitHub`, confirm: draft ? 'Open draft' : 'Open',
-      items: [`“${clip(title, 140)}”`, body.trim() ? `Description: ${clip(body, 200)}` : 'No description'], warnings: [], guard: { head: st.head, branch: st.branch, remoteSha: st.remoteSha, base: into, repo: st.repo },
+      title: `Open a ${draft ? 'draft ' : ''}pull request on ${st.repo}`, where: `from ${st.branch} into ${into}, as ${viewer} on GitHub`, confirm: draft ? 'Open draft' : 'Open',
+      items: [`“${clip(title, 140)}”`, body.trim() ? `Description: ${clip(body, 200)}` : 'No description'], warnings: [], guard: { viewer, head: st.head, branch: st.branch, remoteSha: st.remoteSha, base: into, repo: st.repo },
     };
   },
   async run(ws, payload, guard) {
@@ -516,6 +525,7 @@ const openpr = {
     if (!open) throw fail('GitHub could not confirm whether this branch already has a pull request: try again');
     if (open.length) throw fail(`#${open[0].number} is already open for ${guard.branch}`);
     const pv = await this.preview(ws, payload);
+    if (pv.guard.viewer !== guard.viewer) throw fail('the GitHub account changed: look again');
     for (const k of ['head', 'branch', 'remoteSha', 'base', 'repo']) if (pv.guard[k] !== guard?.[k]) throw fail('the branch moved since the preview: look again');
     // gh creates from this repository's own branch, which may not be the checkout's upstream.
     const ref = await gql('query($o:String!,$r:String!,$ref:String!){repository(owner:$o,name:$r){ref(qualifiedName:$ref){target{oid}}}}',
@@ -540,11 +550,12 @@ const stacklink = {
     const stacks = await GH.ghJson(['api', `repos/${repo}/stacks?pull_request=${Number(pr)}`]);
     const existing = stacks.find((s) => s.pull_requests?.some((p) => p.number === Number(pr)));
     if (existing) throw fail(`#${pr} is already in stack #${existing.number}`);
-    return { title: `Add #${pr} to GitHub stack #${stackNumber}`, where: `on GitHub (${repo})`, confirm: 'Add to stack', items: [`#${pr} goes on top of the stack`], warnings: [], guard: { repo, stackNumber: Number(stackNumber), pr: Number(pr) } };
+    const viewer = await githubAccount();
+    return { title: `Add #${pr} to GitHub stack #${stackNumber}`, where: `on GitHub (${repo}) as ${viewer}`, confirm: 'Add to stack', items: [`#${pr} goes on top of the stack`], warnings: [], guard: { viewer, repo, stackNumber: Number(stackNumber), pr: Number(pr) } };
   },
   async run(ws, { stackNumber, pr }, guard) {
     const pv = await this.preview(ws, { stackNumber, pr });
-    if (Object.keys(pv.guard).some((k) => pv.guard[k] !== guard?.[k])) throw fail('the stack or pull request changed since the preview: look again');
+    if (Object.keys(pv.guard).some((k) => pv.guard[k] !== guard?.[k])) throw fail('the account, stack or pull request changed since the preview: look again');
     await exec(BIN.gh, ['stack', 'link', String(Number(stackNumber)), String(Number(pr))], { cwd: ws.rec.root || ws.gitDir, timeout: 120000 });
     return { message: `#${pr} is in stack #${stackNumber} now.` };
   },
