@@ -1086,13 +1086,13 @@ async function renderHome(error) {
   const size = (p) => (p.add == null ? '<span class="hc sz"></span>' : `<span class="hc sz"><span><span class="add">+${p.add.toLocaleString()}</span> <span class="del">−${p.del.toLocaleString()}</span></span><small>${plural(p.files, 'file')}</small></span>`);
   // the stage in one or two words, coloured only when it asks something of you
   const stageOf = (p) => {
-    if (p.checks === 'FAILURE' || p.checks === 'ERROR') return ['Checks failing', 'fail'];
-    // in Review the section already says it is yours to read: the stage only adds what else is true
-    if (p.whose === 'review') return p.isDraft ? ['Draft', 'quiet'] : p.decision === 'APPROVED' ? ['Approved', 'quiet'] : p.decision === 'CHANGES_REQUESTED' ? ['Changes asked', 'quiet'] : p.checks === 'PENDING' ? ['Checks running', 'quiet'] : ['', ''];
-    if (p.decision === 'CHANGES_REQUESTED') return ['Changes asked', 'warn'];
-    if (p.decision === 'APPROVED') return p.checks === 'PENDING' ? ['Approved · checks', ''] : ['Ready to merge', 'ok'];
     if (p.isDraft) return ['Draft', 'quiet'];
-    return [p.checks === 'PENDING' ? 'Checks running' : 'In review', 'quiet'];
+    if (p.checks === 'FAILURE' || p.checks === 'ERROR') return ['Checks failing', 'fail'];
+    if (p.decision === 'CHANGES_REQUESTED') return ['Changes asked', p.whose === 'review' ? 'quiet' : 'warn'];
+    if (p.checks === 'EXPECTED') return ['Checks expected', 'quiet'];
+    if (p.checks === 'PENDING') return ['Checks running', 'quiet'];
+    if (p.decision === 'APPROVED') return p.clean && p.whose !== 'review' ? ['Ready to merge', 'ok'] : ['Approved', 'quiet'];
+    return p.whose === 'review' ? ['', ''] : ['In review', 'quiet'];
   };
   const prRow = (p, rail) => {
     const w = here.get(`${p.repo}#${p.number}`), [stage, tone] = stageOf(p);
@@ -1105,12 +1105,22 @@ async function renderHome(error) {
     `${stageCell(w.dirty ? plural(w.dirty, 'uncommitted file') : w.kind === 'pr' ? '' : 'Checkout', w.dirty ? 'warn' : 'quiet', w)}<span class="hc sz"></span><span class="hc age">${w.openedAt ? esc(ago(w.openedAt)) : ''}</span></a><button class="icon hm" data-hm aria-label="More">${I.more}</button></div>`;
   // PRs whose base is another's head in the same repo are one stack: drawn together, base first, joined by a rail
   const stacked = (rows) => {
-    const key = (p) => `${p.repo}:${p.head}`, byHead = new Map(rows.filter((p) => p.head).map((p) => [key(p), p]));
-    const below = (p) => byHead.get(`${p.repo}:${p.base}`);
+    const byHead = new Map();
+    for (const p of rows) if (p.head) {
+      const key = `${p.repo}:${p.head}`;
+      byHead.set(key, byHead.has(key) ? null : p);
+    }
+    const below = (p) => byHead.get(`${p.repo}:${p.head}`) === p && byHead.get(`${p.repo}:${p.base}`);
     const out = [], used = new Set();
     for (const p of rows) {
       if (used.has(p)) continue;
-      let root = p; while (below(root) && !used.has(below(root)) && below(root) !== p) root = below(root);
+      const seen = new Set();
+      let root = p;
+      while (below(root) && !used.has(below(root)) && !seen.has(root)) {
+        seen.add(root);
+        root = below(root);
+      }
+      if (seen.has(root)) { used.add(p); out.push([p]); continue; }
       const chain = [root]; used.add(root);
       for (let next; (next = rows.find((x) => !used.has(x) && below(x) === chain.at(-1)));) { chain.push(next); used.add(next); }
       out.push(chain);

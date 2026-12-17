@@ -209,7 +209,7 @@ export function githubRepoOf(url) {
 
 // The inbox, sorted by whose move it is. One GraphQL search each for "review requested from me" and "mine", with
 // each PR's review decision and check state, so home can say "your move" or "waiting on others" and why.
-const SEARCH = `query($q:String!){viewer{login} search(query:$q,type:ISSUE,first:40){nodes{... on PullRequest{number title url isDraft updatedAt
+const SEARCH = `query($q:String!){viewer{login} search(query:$q,type:ISSUE,first:40){nodes{... on PullRequest{number title url isDraft mergeable mergeStateStatus updatedAt
   additions deletions changedFiles headRefName baseRefName
   repository{nameWithOwner} author{login __typename} reviewDecision commits(last:1){nodes{commit{statusCheckRollup{state}}}}}}}}`;
 // The last whole answer is kept on disk as well, with whose it is (the login its searches ran as), so home has it at once
@@ -260,14 +260,17 @@ async function readInbox() {
   const row = (p, whose) => {
     const checks = p.commits?.nodes?.[0]?.commit?.statusCheckRollup?.state || null; // SUCCESS FAILURE ERROR PENDING EXPECTED
     const bot = p.author?.__typename === 'Bot' || /\[bot\]$/.test(p.author?.login || '');
+    const clean = !p.isDraft && p.mergeable === 'MERGEABLE' && p.mergeStateStatus === 'CLEAN' && (!checks || checks === 'SUCCESS');
     let move, stage;
     if (whose === 'review') { move = 'you'; stage = 'review requested'; }
     else if (whose === 'assigned') { move = 'them'; stage = p.isDraft ? 'assigned to you · draft' : checks === 'FAILURE' || checks === 'ERROR' ? 'assigned to you · checks failing' : 'assigned to you'; }
+    else if (p.isDraft) { move = 'them'; stage = 'draft'; }
     else if (p.reviewDecision === 'CHANGES_REQUESTED') { move = 'you'; stage = 'changes requested'; }
     else if (checks === 'FAILURE' || checks === 'ERROR') { move = 'you'; stage = 'checks failing'; }
-    else if (p.reviewDecision === 'APPROVED') { move = 'you'; stage = checks === 'PENDING' ? 'approved · checks running' : 'approved · ready to merge'; }
+    else if (checks === 'EXPECTED' || checks === 'PENDING') { move = 'them'; stage = checks === 'EXPECTED' ? 'checks expected' : 'checks running'; }
+    else if (p.reviewDecision === 'APPROVED') { move = 'you'; stage = clean ? 'approved · ready to merge' : 'approved'; }
     else { move = 'them'; stage = p.isDraft ? 'draft' : checks === 'PENDING' ? 'checks running' : 'waiting on review'; }
-    return { repo: p.repository?.nameWithOwner, number: p.number, title: p.title, author: p.author?.login, bot, updatedAt: p.updatedAt, isDraft: p.isDraft, url: p.url, checks, decision: p.reviewDecision, move, stage, whose, add: p.additions ?? null, del: p.deletions ?? null, files: p.changedFiles ?? null, head: p.headRefName || null, base: p.baseRefName || null, assigned: mineAssigned.has(`${p.repository?.nameWithOwner}#${p.number}`) };
+    return { repo: p.repository?.nameWithOwner, number: p.number, title: p.title, author: p.author?.login, bot, updatedAt: p.updatedAt, isDraft: p.isDraft, url: p.url, checks, clean, decision: p.reviewDecision, move, stage, whose, add: p.additions ?? null, del: p.deletions ?? null, files: p.changedFiles ?? null, head: p.headRefName || null, base: p.baseRefName || null, assigned: mineAssigned.has(`${p.repository?.nameWithOwner}#${p.number}`) };
   };
   const value = {
     // one row per PR: a review request wins, then yours, then one you are only assigned to

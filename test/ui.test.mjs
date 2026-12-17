@@ -604,3 +604,24 @@ test('GitHub emoji shortcodes become emoji, beside links and from the full list'
   assert.equal(EMOJI.technologist, '\u{1f9d1}\u200d\u{1f4bb}');
   assert.equal(EMOJI.rainbow_flag, '\u{1f3f3}\ufe0f\u200d\u{1f308}');
 });
+
+test('home draws each row once even when its parents cycle or are ambiguous', () => {
+  const src = fs.readFileSync(new URL('../web/js/main.js', import.meta.url), 'utf8');
+  const code = src.slice(src.indexOf('  const stacked = (rows)'), src.indexOf('  const section = (id, title, n, rows'));
+  const rows = ['ca', 'ab', 'ba'].map(([head, base]) => ({ head, base, repo: 'repo' }));
+  const draw = () => vm.runInNewContext(code + 'stacked(rows)', { rows, prRow: (p, rail) => p.head + (rail || '') }, { timeout: 500 });
+  assert.equal(draw(), 'cab');
+  rows.push({ ...rows[1], base: 'main' });
+  assert.equal(draw().length, 4);
+});
+
+test('home reserves merge readiness for a clean non-draft approval', () => {
+  const src = fs.readFileSync(new URL('../web/js/main.js', import.meta.url), 'utf8');
+  const stage = vm.runInNewContext(src.slice(src.indexOf('  const stageOf ='), src.indexOf('  const prRow =')) + 'stageOf');
+  const word = (p) => stage({ decision: 'APPROVED', ...p })[0];
+  assert.equal(word({ isDraft: true }), 'Draft');
+  assert.equal(word({ checks: 'EXPECTED' }), 'Checks expected');
+  assert.equal(word({ checks: 'PENDING' }), 'Checks running');
+  assert.equal(word({ checks: 'SUCCESS' }), 'Approved');
+  assert.equal(word({ checks: 'SUCCESS', clean: true }), 'Ready to merge');
+});
