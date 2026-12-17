@@ -1150,22 +1150,58 @@ function contextSize(s) {
   } catch { return null; }
 }
 
+// What the Claude desktop app knows of its Code sessions, by CLI session id: whether one is archived there, and the
+// name it shows. The app keeps a record per session (some hundreds, ~200 MB in all), so each is parsed once and again
+// only when it changes. Not the desktop app (another platform, or none installed): nothing, and nothing is hidden.
+const APP_SESSIONS = path.join(HOME_DIR, 'Library', 'Application Support', 'Claude', 'claude-code-sessions');
+const appRecords = new Map(); // file -> { mtimeMs, cli, archived, title }
+let appScan = null; // the scan under way: callers share it
+const appSessions = () => (appScan ||= scanAppSessions().finally(() => { appScan = null; }));
+async function scanAppSessions() {
+  const files = [];
+  let unreadable = false;
+  const walk = async (dir, depth) => {
+    let entries;
+    try { entries = await fs.promises.readdir(dir, { withFileTypes: true }); } catch (e) { if (e.code !== 'ENOENT') unreadable = true; return; }
+    for (const e of entries) {
+      const p = path.join(dir, e.name);
+      if (e.isDirectory() && depth < 2) await walk(p, depth + 1);
+      else if (e.isFile() && depth === 2 && /^local_.*\.json$/.test(e.name)) files.push(p);
+    }
+  };
+  await walk(APP_SESSIONS, 0);
+  if (!unreadable) { const seen = new Set(files); for (const f of appRecords.keys()) if (!seen.has(f)) appRecords.delete(f); }
+  // a few at a time: a cold scan reads them all
+  for (let i = 0; i < files.length; i += 8) await Promise.all(files.slice(i, i + 8).map(async (f) => {
+    const st = await fs.promises.stat(f).catch(() => null);
+    if (!st || appRecords.get(f)?.mtimeMs === st.mtimeMs) return;
+    try {
+      const d = JSON.parse(await fs.promises.readFile(f, 'utf8'));
+      appRecords.set(f, { mtimeMs: st.mtimeMs, cli: d.cliSessionId || null, archived: !!d.isArchived, title: typeof d.title === 'string' ? d.title : null });
+    } catch {} // mid-write: the last good record stands, and the next scan reads it again
+  }));
+  const byCli = new Map();
+  for (const r of appRecords.values()) if (r.cli) byCli.set(r.cli, r);
+  return byCli;
+}
+
 // Sessions loupe started for its own questions: not ones to link a chat to.
 const TOOL_PROMPT = /^(The reviewer left a|\(A reply in the (review|whole-branch) thread|\(A new question about the branch|Write a review brief|Lines .* of .*:\n```)/;
 export async function sessionsFor(ws) {
   const dir = ws.rec.kind === 'local' ? ws.rec.root : ws.rec.clone;
   const own = new Set(registry.data.ownSessions);
-  let list = [];
-  try { list = await listSessions({ dir, limit: 60 }); } catch { list = []; }
+  const [list, app] = await Promise.all([listSessions({ dir, limit: 200 }).catch(() => []), appSessions()]);
   const branch = ws.meta?.branch;
   return list
-    .filter((s) => !own.has(s.sessionId) && !(s.cwd || '').startsWith(path.join(STATE_DIR, 'worktrees')) && !TOOL_PROMPT.test(s.firstPrompt || s.summary || ''))
+    // archived: in the SDK's own mark, or in the desktop app
+    .filter((s) => !own.has(s.sessionId) && !s.archived && !app.get(s.sessionId)?.archived && !(s.cwd || '').startsWith(path.join(STATE_DIR, 'worktrees')) && !TOOL_PROMPT.test(s.firstPrompt || s.summary || ''))
     .map((s) => ({
-      sessionId: s.sessionId, title: s.customTitle || s.summary || s.firstPrompt || '(untitled)', firstPrompt: s.firstPrompt,
-      branch: s.gitBranch, cwd: s.cwd, at: s.lastModified, tokens: contextSize(s), onBranch: !!branch && s.gitBranch === branch,
+      sessionId: s.sessionId, title: app.get(s.sessionId)?.title || s.customTitle || s.summary || s.firstPrompt || '(untitled)', firstPrompt: s.firstPrompt,
+      branch: s.gitBranch, cwd: s.cwd, at: s.lastModified, onBranch: !!branch && s.gitBranch === branch, s,
     }))
     .sort((a, b) => b.onBranch - a.onBranch || b.at - a.at)
-    .slice(0, 40);
+    .slice(0, 40)
+    .map(({ s, ...row }) => ({ ...row, tokens: contextSize(s) })); // reads each transcript's tail: only the ones shown
 }
 
 // ------------------------------------------------------------------ drafts: a commit message, a PR's title and body
