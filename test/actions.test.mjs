@@ -368,3 +368,31 @@ test('a changed account or pending summary stops submission', async () => {
   await assert.rejects(ACTIONS.review.run(ws, approval, guard), /summary changed/);
   await assert.rejects(ACTIONS.review.preview(ws, { ...approval, pendingBody: 'older' }), /summary changed/);
 });
+
+test('commit uses the selected tree even with forged paths, staged neighbors and a late edit', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const root = fs.mkdtempSync(path.join(tmp, 'snapshot-'));
+  const git = (...args) => execFileSync('git', ['-C', root, ...args]).toString().trim();
+  const write = (p, value) => fs.writeFileSync(path.join(root, p), value);
+  git('init', '-q', '-b', 'topic');
+  git('config', 'user.name', 'test'); git('config', 'user.email', 'test@example.invalid');
+  write('before', 'old'); git('add', '.'); git('commit', '-qm', 'first');
+  git('mv', 'before', 'after');
+  write('neighbor', 'staged'); git('add', 'neighbor');
+  const ws = { rec: { kind: 'local', root }, meta: {}, async sync() {} };
+  const payload = { paths: ['after'], message: 'move' };
+  const { guard } = await ACTIONS.commit.preview(ws, payload);
+  guard.paths = ['neighbor'];
+  const hook = path.join(root, '.git/hooks/pre-commit');
+  fs.writeFileSync(hook, '#!/bin/sh\necho later > after\n', { mode: 0o755 });
+  await ACTIONS.commit.run(ws, payload, guard);
+  assert.equal(git('ls-tree', '--name-only', 'HEAD'), 'after');
+  assert.equal(git('show', 'HEAD:after'), 'old');
+  assert.equal(git('diff', '--cached', '--name-only'), 'neighbor');
+  assert.equal(git('diff', '--name-only'), 'after');
+  write('big', Buffer.alloc(9 * 1024 * 1024));
+  payload.paths = ['big'];
+  const before = await ACTIONS.commit.preview(ws, payload);
+  write('big', Buffer.alloc(9 * 1024 * 1024, 1));
+  await assert.rejects(ACTIONS.commit.run(ws, payload, before.guard), /changed since/);
+});

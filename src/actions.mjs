@@ -7,7 +7,8 @@ import { run as exec, uid } from './util.mjs';
 import * as GH from './github.mjs';
 import { readAt, readWorktree, WORKTREE, changedFiles } from './git.mjs';
 import { git as gitRun } from './util.mjs';
-import { contentKey } from './workspaces.mjs';
+import crypto from 'node:crypto';
+import os from 'node:os';
 import fsShip from 'node:fs';
 import pathShip from 'node:path';
 
@@ -359,6 +360,24 @@ export async function shipState(ws) {
 }
 export const shipOut = (st) => { const { wipFiles, ...rest } = st; return rest; };
 
+// Build the exact tree in a private index. Git accounts for modes, symlinks, filters and files too large to display.
+async function withIndex(ws, fn) {
+  const dir = fsShip.mkdtempSync(pathShip.join(os.tmpdir(), 'loupe-index-'));
+  try { return await fn({ GIT_INDEX_FILE: pathShip.join(dir, 'index') }, dir); }
+  finally { fsShip.rmSync(dir, { recursive: true, force: true }); }
+}
+
+async function commitTree(ws, head, paths) {
+  return withIndex(ws, async (env) => {
+    await g(ws, ['read-tree', head], { env });
+    if (paths.length) await g(ws, ['add', '-A', '-f', '--pathspec-from-file=-', '--pathspec-file-nul'], { env, input: paths.join('\0') + '\0' });
+    const changed = await g(ws, ['diff', '--cached', '--no-renames', '--name-only', '-z', head], { env });
+    const selected = new Set(paths);
+    if (changed.split('\0').some((p) => p && !selected.has(p))) throw fail('a selected path is now a directory: look again');
+    return (await g(ws, ['write-tree'], { env })).trim();
+  });
+}
+
 const commit = {
   modal: true,
   async preview(ws, { paths = [], message = '', amend = false, branch: newBranch = '' }) {
@@ -372,6 +391,9 @@ const commit = {
     if (amend && st.remoteSha && st.ahead === 0) warnings.push('The last commit is already on the remote: after amending, pushing has to overwrite it.');
     const hooks = fsShip.existsSync(pathShip.join(ws.rec.root, '.git', 'hooks', 'pre-commit')) || (await g(ws, ['config', 'core.hooksPath']).catch(() => '')).trim();
     if (hooks) warnings.push('The repository\'s commit hooks run, as they would in a terminal.');
+    const selected = [...new Set(pick.flatMap((f) => f.oldPath ? [f.oldPath, f.path] : [f.path]))];
+    const tree = await commitTree(ws, st.head, selected);
+    const files = crypto.createHash('sha256').update(JSON.stringify([tree, selected, message.trim(), !!amend, newBranch.trim()])).digest('hex');
     const [subject, ...rest] = message.trim().split('\n');
     return {
       title: `${amend ? 'Amend the last commit' : `Commit ${pick.length} file${pick.length === 1 ? '' : 's'}`} on ${newBranch.trim() || st.branch}`,
@@ -379,7 +401,7 @@ const commit = {
       items: [`“${clip(subject, 120)}”${rest.join('').trim() ? ' + body' : ''}`, ...(newBranch.trim() ? [`On a new branch ${newBranch.trim()}, from ${st.branch}`] : []), ...pick.map((f) => `${f.untracked ? 'new ' : f.status === 'D' ? 'delete ' : ''}${f.path}  +${f.added} −${f.deleted}`)],
       warnings,
       // The files as you saw them, on the branch you saw: if either changes before you confirm, the commit is refused.
-      guard: { head: st.head, branch: st.branch, files: contentKey(pick), paths: pick.flatMap((f) => (f.oldPath ? [f.oldPath, f.path] : [f.path])) },
+      guard: { head: st.head, branch: st.branch, files, tree, paths: selected },
     };
   },
   async run(ws, payload, guard) {
@@ -390,14 +412,26 @@ const commit = {
       if (!/^[\w./-]+$/.test(nb) || nb.startsWith('-') || nb.includes('..') || nb.endsWith('.lock')) throw fail(`"${nb}" is not a branch name`, 400);
       await g(ws, ['switch', '-c', nb]);
     }
-    const paths = guard.paths;
-    // Only the picked paths: anything you or a session had already staged stays staged, uncommitted.
-    if (paths.length) await g(ws, ['add', '-A', '--', ...paths]);
-    // --only: the commit holds exactly these paths (or, amending with none, only the new message).
-    const argv = ['commit', '--only', ...(payload.amend ? ['--amend'] : []), '-F', '-', ...(paths.length ? ['--', ...paths] : [])];
-    let out;
-    try { out = await g(ws, argv, { input: payload.message.trim() + '\n', timeout: 10 * 60 * 1000 }); }
-    catch (e) { throw fail(`git commit failed${/hook/i.test(e.stderr) ? ' in a hook' : ''}: ${clip(e.stderr || e.message, 400)}`, 422); }
+    const { paths, tree, head, branch } = pv.guard;
+    const ref = (await g(ws, ['symbolic-ref', '-q', 'HEAD']).catch(() => '')).trim();
+    if (ref !== 'refs/heads/' + (nb || branch)) throw fail('the branch moved: look again');
+    // Run normal commit hooks against a detached HEAD. A hook that stages anything else cannot
+    // publish it, and a concurrent commit on the real branch makes update-ref fail.
+    const out = await withIndex(ws, async (env, dir) => {
+      const common = (await g(ws, ['rev-parse', '--path-format=absolute', '--git-common-dir'])).trim();
+      Object.assign(env, { GIT_DIR: dir, GIT_COMMON_DIR: common, GIT_WORK_TREE: ws.rec.root });
+      fsShip.writeFileSync(pathShip.join(dir, 'HEAD'), head + '\n');
+      await g(ws, ['read-tree', tree], { env });
+      let output;
+      try { output = await g(ws, ['commit', ...(payload.amend ? ['--amend'] : []), '-F', '-'], { env, input: payload.message.trim() + '\n', timeout: 600000 }); }
+      catch (e) { throw fail(`git commit failed: ${clip(e.stderr || e.message, 400)}`, 422); }
+      const [oid, actual] = (await g(ws, ['rev-parse', 'HEAD', 'HEAD^{tree}'], { env })).trim().split('\n');
+      if (tree !== actual) throw fail('a hook changed the selected files: look again');
+      await g(ws, ['update-ref', '-m', 'commit: ' + payload.message.split('\n')[0], ref, oid, head]);
+      // Leave unrelated staged paths alone. Any subsequent worktree edit stays unstaged.
+      if (paths.length) await g(ws, ['reset', '-q', oid, '--pathspec-from-file=-', '--pathspec-file-nul'], { input: paths.join('\0') + '\0' });
+      return output;
+    });
     await ws.sync(true);
     return { message: `Committed ${ws.meta.head}: ${clip(payload.message.split('\n')[0], 80)}`, output: clip(out, 400) };
   },
