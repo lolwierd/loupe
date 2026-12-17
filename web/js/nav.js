@@ -135,7 +135,9 @@ export async function goLoc(loc, origin, restore, { remembered = false, back = n
   if (i < 0) return openViewer({ path: p, line: loc.line, side });
   // a range (loc.end: a mark's lines) is centred on its first line and every line of it flashes, to the end (cards.js)
   const items = S.items.get(p), k = items.findIndex((it) => it.i === i || it.L === i || it.R === i);
-  card.querySelector(`.ln[data-k="${k}"]`)?.scrollIntoView({ block: 'center' });
+  const at = card.querySelector(`.ln[data-k="${k}"]`);
+  unpin(); S.landing = null;
+  if (at) { at.scrollIntoView({ block: 'center' }); pinAt(at); }
   const lines = [];
   for (let line = loc.line, last = Math.max(loc.line, loc.end || loc.line); line <= last && lines.length < 400; line++) lines.push(line);
   flashLines(p, side, lines);
@@ -144,19 +146,45 @@ export async function goLoc(loc, origin, restore, { remembered = false, back = n
 // To a file's top, or to its section's heading when it opens one (the guide's why stays in view). A glide only over a
 // short way: a long one passes cards that load their bodies as it goes, so the file moves under it and it lands short,
 // then snaps. While it glides the file stays the one you are reading (S.landing): the files it passes do not open their
-// sections in the guide's contents one by one. It ends at the scroll's end, or at a wheel or key of yours.
+// sections in the guide's contents one by one. It ends at the scroll's end, or at a wheel, key or click of yours.
 function glideTo(p, card) {
   const head = card.previousElementSibling?.classList.contains('gsec') ? card.previousElementSibling : card;
   const c = $('#center'), dist = Math.abs(head.getBoundingClientRect().top - c.getBoundingClientRect().top);
   const glide = !reducedMotion() && dist < c.clientHeight * 1.5;
+  unpin();
   S.landing = glide ? p : null;
   head.scrollIntoView({ block: 'start', behavior: glide ? 'smooth' : 'auto' });
-  if (glide) { clearTimeout(landT); landT = setTimeout(land, 1200); }
+  if (glide) { gliding = head; clearTimeout(landT); landT = setTimeout(land, 1200); } else pinAt(head);
 }
-let landT = 0;
-function land() { clearTimeout(landT); S.landing = null; }
-document.addEventListener('scrollend', (e) => { if (e.target.id === 'center') land(); }, true);
-for (const ev of ['wheel', 'touchstart', 'keydown']) document.addEventListener(ev, () => { if (S.landing) land(); }, { capture: true, passive: true });
+let landT = 0, gliding = null;
+function land() { clearTimeout(landT); S.landing = null; if (gliding?.isConnected) pinAt(gliding); gliding = null; }
+// Where a jump landed holds still while the bodies around it load: one growing above it would push it down the page.
+// The browser's scroll anchoring does not hold it here (it anchors on whatever card it picks, and a body loading from
+// its placeholder moves that too), so the jump keeps it in place itself until the page stops growing for 1.5 s, or you
+// move the page.
+let pin = null;
+const grew = new ResizeObserver(() => { if (pin) holdPin(); });
+function pinAt(el) {
+  unpin();
+  const c = $('#center'), cards = $('#cards');
+  if (!c || !cards) return;
+  pin = { el, off: el.getBoundingClientRect().top - c.getBoundingClientRect().top, t: setTimeout(unpin, 1500) };
+  c.style.overflowAnchor = 'none';
+  grew.observe(cards);
+}
+function holdPin() {
+  const c = $('#center');
+  if (!c || !pin.el.isConnected) return unpin();
+  c.scrollTop += pin.el.getBoundingClientRect().top - c.getBoundingClientRect().top - pin.off;
+  clearTimeout(pin.t); pin.t = setTimeout(unpin, 1500);
+}
+function unpin() {
+  if (!pin) return;
+  clearTimeout(pin.t); pin = null; grew.disconnect();
+  const c = $('#center'); if (c) c.style.overflowAnchor = '';
+}
+document.addEventListener('scrollend', (e) => { if (e.target.id === 'center' && S.landing) land(); }, true);
+for (const ev of ['wheel', 'touchstart', 'keydown', 'mousedown']) document.addEventListener(ev, () => { if (S.landing) { gliding = null; land(); } unpin(); }, { capture: true, passive: true });
 
 export async function goThread(id) {
   const th = S.review.threads.find((t) => t.id === id);
