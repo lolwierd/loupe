@@ -718,12 +718,15 @@ function handler(req, res) {
 // l.local serves nothing and opens nothing: a GET or HEAD goes to the same path on loupe.local, so a GitHub pull request
 // link with github.com swapped for l.local arrives as the link the page already opens (or asks about, when it came from
 // another site; a redirect keeps the browser's own sense of where the click came from). The target is built from our own
-// name, the port this connection came in on and the parsed path, never from the Host header or the raw request line.
+// name, the https address or the port this connection came in on, and the parsed path, never from the Host header or the
+// raw request line.
 function shortRedirect(req, res, url) {
   if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405, { Allow: 'GET, HEAD', 'Content-Type': 'text/plain' }); return res.end('l.local only redirects\n'); }
   const tls = !!req.socket.encrypted, port = req.socket.localPort;
   const dflt = tls ? port === 443 : port === 80;
-  res.writeHead(302, { Location: `${tls ? 'https' : 'http'}://${HOSTNAME}${dflt ? '' : ':' + port}${url.pathname}${url.search}`, 'Cache-Control': 'no-store' });
+  // With https on, both schemes go to the https address, which carries no port when a proxy holds 443.
+  const origin = HTTPS_ORIGIN || `${tls ? 'https' : 'http'}://${HOSTNAME}${dflt ? '' : ':' + port}`;
+  res.writeHead(302, { Location: `${origin}${url.pathname}${url.search}`, 'Cache-Control': 'no-store' });
   res.end();
 }
 
