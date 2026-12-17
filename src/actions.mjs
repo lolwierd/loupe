@@ -469,11 +469,15 @@ const push = {
     for (const k of ['head', 'branch', 'remote', 'dest', 'remoteSha']) if (st[k] !== guard?.[k]) throw fail('the branch, its remote or its upstream moved since the preview: look again');
     if (st.remoteSha && st.ahead === 0) throw fail('the remote already contains this commit');
     // The exact destination the preview named; an overwrite only with a lease on the exact commit it showed.
-    // The local branch ref (so -u can track it), checked a moment ago to be at the previewed commit.
-    const argv = ['push', ...(st.upstream ? [] : ['-u']), st.remote, `refs/heads/${st.branch}:${st.dest}`];
+    // A local branch can move while git is reading the diff. Send the commit, never the branch.
+    const argv = ['push', '--no-follow-tags', '--', st.remote, `${guard.head}:${guard.dest}`];
     if (st.behind > 0) { if (!payload.force) throw fail('this push overwrites the remote: confirm it as an overwrite'); argv.splice(1, 0, `--force-with-lease=${st.dest}:${guard.remoteSha}`); }
     try { await g(ws, argv, { timeout: 5 * 60 * 1000 }); }
     catch (e) { throw fail(`git push failed: ${clip(e.stderr || e.message, 400)}`, 422); }
+    if (!st.upstream) {
+      const tracked = await g(ws, ['branch', '--set-upstream-to=' + st.remoteRef, '--', st.branch]).then(() => true, () => false);
+      if (!tracked) return { message: `Pushed ${st.branch} to ${st.remote}, but could not set its upstream.` };
+    }
     ws.fetchGithub(true).catch(() => {});
     return { message: `Pushed ${st.branch} to ${st.remote}${st.behind > 0 ? ' (overwrote it, with a lease)' : ''}.` };
   },
@@ -502,7 +506,6 @@ const openpr = {
     };
   },
   async run(ws, payload, guard) {
-    // the one thing GitHub must say now: whether this branch already has an open pull request (not a full refresh)
     const [owner, repo] = String(guard?.repo || '').split('/');
     // the remote loupe reads the checkout's PR from (origin, else the first), as the preview did, read again now
     const remotes = (await g(local(ws), ['remote', '-v']).catch(() => '')).split('\n');
@@ -514,6 +517,12 @@ const openpr = {
     if (open.length) throw fail(`#${open[0].number} is already open for ${guard.branch}`);
     const pv = await this.preview(ws, payload);
     for (const k of ['head', 'branch', 'remoteSha', 'base', 'repo']) if (pv.guard[k] !== guard?.[k]) throw fail('the branch moved since the preview: look again');
+    // gh creates from this repository's own branch, which may not be the checkout's upstream.
+    const ref = await gql('query($o:String!,$r:String!,$ref:String!){repository(owner:$o,name:$r){ref(qualifiedName:$ref){target{oid}}}}',
+      { o: owner, r: repo, ref: 'refs/heads/' + guard.branch }).catch(() => null);
+    if (ref?.errors?.length || ref?.data?.repository?.ref?.target?.oid !== guard.head) {
+      throw fail(`GitHub could not confirm ${guard.repo}:${guard.branch} at the reviewed commit: push that branch first`);
+    }
     const out = await exec(BIN.gh, ['pr', 'create', '--repo', guard.repo, '--head', guard.branch, '--base', guard.base, `--title=${payload.title.trim()}`, '--body-file', '-', ...(payload.draft === false ? [] : ['--draft'])], { cwd: ws.rec.root, input: payload.body || '', timeout: 120000 });
     const url = out.trim().split('\n').pop();
     await ws.fetchGithub(true).catch(() => {});

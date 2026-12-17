@@ -24,7 +24,9 @@ const values = Object.fromEntries(process.argv.slice(2).filter(a => a.includes('
 const page = (nodes, endCursor = null) => ({ nodes, pageInfo: { hasNextPage: !!endCursor, endCursor } });
 const c = (id) => ({ id, body: id, path: 'file', originalLine: 2, outdated: true });
 if (process.argv[3] === 'user') { console.log('me'); process.exit(0); }
+if (process.argv[2] === 'pr' && process.argv[3] === 'list') { console.log('[]'); process.exit(0); }
 let data;
+if (values.ref) data = { repository: { ref: { target: { oid: 'unreviewed' } } } };
 if (values.query?.includes('reviews(first:') && fs.existsSync(${JSON.stringify(holds)})) {
   const h = JSON.parse(fs.readFileSync(${JSON.stringify(holds)}, 'utf8'));
   const mine = h.review && { id: h.review.id, viewerDidAuthor: true, body: h.review.body || '', comments: page((h.review.comments || []).map((x) => ({ id: x.nodeId, databaseId: x.id, body: x.body, path: x.path, line: x.line, outdated: !!x.outdated }))) };
@@ -395,4 +397,35 @@ test('commit uses the selected tree even with forged paths, staged neighbors and
   const before = await ACTIONS.commit.preview(ws, payload);
   write('big', Buffer.alloc(9 * 1024 * 1024, 1));
   await assert.rejects(ACTIONS.commit.run(ws, payload, before.guard), /changed since/);
+});
+
+test('push sends the confirmed object even if its branch advances, and PR creation checks the live GitHub ref', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const { BIN } = await import('../src/config.mjs');
+  const root = fs.mkdtempSync(path.join(tmp, 'push-'));
+  const git = (...args) => execFileSync('git', ['-C', root, ...args]).toString().trim();
+  const bare = path.join(tmp, 'remote.git');
+  git('init', '--bare', '-q', bare);
+  git('init', '-q', '-b', 'topic');
+  git('config', 'user.name', 'test'); git('config', 'user.email', 'test@example.invalid');
+  git('remote', 'add', 'origin', bare);
+  git('commit', '--allow-empty', '-qm', 'first');
+  const ws = { rec: { kind: 'local', root }, meta: {}, async fetchGithub() {} };
+  const { guard } = await ACTIONS.push.preview(ws, {});
+  const orig = BIN.git;
+  BIN.git = path.join(tmp, 'git-race');
+  fs.writeFileSync(BIN.git, '#!/bin/sh\nif [ "$3" = push ]; then git commit --allow-empty -qm later; fi\nexec git "$@"\n', { mode: 0o755 });
+  try { await ACTIONS.push.run(ws, {}, guard); } finally { BIN.git = orig; }
+  assert.notEqual(git('rev-parse', 'HEAD'), guard.head);
+  assert.equal(git('rev-parse', '@{u}'), guard.head);
+  assert.equal(git('--git-dir', bare, 'rev-parse', 'refs/heads/topic'), guard.head);
+  git('remote', 'rename', 'origin', 'fork');
+  git('remote', 'add', 'origin', 'https://github.com/acme/repo.git');
+  git('update-ref', 'refs/remotes/fork/topic', git('rev-parse', 'HEAD'));
+  ws.github = { repoFull: 'acme/repo' };
+  const payload = { title: 'Topic', base: 'main' };
+  const pv = await ACTIONS.openpr.preview(ws, payload);
+  await assert.rejects(ACTIONS.openpr.run(ws, payload, pv.guard), /could not confirm acme\/repo:topic/);
+  const last = JSON.parse(fs.readFileSync(log, 'utf8').trim().split('\n').at(-1));
+  assert.ok(last.includes('ref=refs/heads/topic') && last.includes('o=acme'));
 });
