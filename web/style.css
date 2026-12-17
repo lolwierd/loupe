@@ -742,7 +742,7 @@ details.sect[open] > summary.sh::after { transform: none; }
 .vbody { overflow: auto; font: var(--t-code)/20px var(--f-mono); padding-bottom: 30vh; }
 .vbody .ln { grid-template-columns: 56px minmax(0, 1fr); }
 .vbody .ln .cd { padding-left: var(--s4); }
-.tip { position: fixed; z-index: 70; max-width: min(640px, 70vw); max-height: 50vh; overflow: auto; padding: var(--s3) var(--s4); background: var(--float-fill); border: 1px solid transparent; border-radius: var(--r3); }
+.tip { position: fixed; z-index: 70; max-width: min(640px, 70vw); max-height: 50vh; overflow: auto; overscroll-behavior: contain; padding: var(--s3) var(--s4); background: var(--float-fill); border: 1px solid transparent; border-radius: var(--r3); }
 .tip .md { font-size: var(--t-ui); }
 .tip .foot { margin-top: var(--s3); padding-top: var(--s2); border-top: 1px solid var(--rule); font-size: var(--t-meta); color: var(--ink-3); }
 .scrim { position: fixed; inset: 0; z-index: 85; background: var(--scrim-soft); display: grid; place-items: start center; padding-top: 12vh; }

@@ -160,7 +160,7 @@ let landT = 0, gliding = null;
 function land() { clearTimeout(landT); S.landing = null; if (gliding?.isConnected) pinAt(gliding); gliding = null; }
 // Where a jump landed holds still while the bodies around it load: one growing above it would push it down the page.
 // The browser's scroll anchoring does not hold it here (it anchors on whatever card it picks, and a body loading from
-// its placeholder moves that too), so the jump keeps it in place itself until the page stops growing for 1.5 s, or you
+// its placeholder moves that too), so the jump puts it back after each growth, measured where it really is until the page stops growing for 1.5 s, or you
 // move the page.
 let pin = null;
 const grew = new ResizeObserver(() => { if (pin) holdPin(); });
@@ -169,7 +169,6 @@ function pinAt(el) {
   const c = $('#center'), cards = $('#cards');
   if (!c || !cards) return;
   pin = { el, off: el.getBoundingClientRect().top - c.getBoundingClientRect().top, t: setTimeout(unpin, 1500) };
-  c.style.overflowAnchor = 'none';
   grew.observe(cards);
 }
 function holdPin() {
@@ -181,7 +180,6 @@ function holdPin() {
 function unpin() {
   if (!pin) return;
   clearTimeout(pin.t); pin = null; grew.disconnect();
-  const c = $('#center'); if (c) c.style.overflowAnchor = '';
 }
 document.addEventListener('scrollend', (e) => { if (e.target.id === 'center' && S.landing) land(); }, true);
 for (const ev of ['wheel', 'touchstart', 'keydown', 'mousedown']) document.addEventListener(ev, () => { if (S.landing) { gliding = null; land(); } unpin(); }, { capture: true, passive: true });
