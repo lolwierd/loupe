@@ -649,6 +649,7 @@ function listenWs() {
     refreshRunButtons();
   };
   on('models', models);
+  on('closed', () => { es.close(); location.replace('/home'); });
   // A reconnect can have missed events (an answer's last one): read everything again, quietly.
   es.addEventListener('error', () => { S.lost = true; });
   on('hello', (d) => {

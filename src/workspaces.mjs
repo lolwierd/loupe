@@ -26,6 +26,40 @@ export const settings = () => {
   return st;
 };
 const live = new Map(); // id -> Workspace
+const streams = new Set(), closing = new Map();
+let records, byId, byKey, slugs;
+function index() {
+  if (records === registry.data.workspaces && byId.size === records.length) return;
+  records = registry.data.workspaces;
+  byId = new Map(); byKey = new Map(); slugs = new Map();
+  for (const r of records) {
+    byId.set(r.id, r);
+    byKey.set(workspaceId(r), r);
+    slugs.set(r.slug.toLowerCase(), r);
+  }
+}
+export function record(id) { index(); return byId.get(id); }
+export const active = () => live.values();
+export const streaming = () => streams.values();
+export function summaries() {
+  return registry.data.workspaces.map((r) => live.get(r.id)?.summary() || {
+    id: r.id, kind: r.kind, url: '/' + r.slug, slug: r.slug, status: 'idle',
+    repo: r.kind === 'pr' ? r.owner + '/' + r.repo : path.basename(r.root),
+    title: r.kind === 'pr' ? r.pr?.title || r.owner + '/' + r.repo + '#' + r.number : path.basename(r.root),
+    number: r.number, author: r.pr?.author, root: r.root || r.worktree,
+    ...r.summary, openedAt: r.openedAt,
+  });
+}
+export function evictIdle(now = Date.now()) {
+  for (const ws of live.values()) {
+    if (ws.clients.size || ws.requests || ws.jobs.size || now - ws.used < 20 * 60000) continue;
+    const d = ws.review.data;
+    if (d.brief?.pending || d.brief?.scene?.pending || d.notes?.pending
+        || Object.values(d.convs).some((c) => c.messages?.some((m) => m.pending))) continue;
+    try { ws.remember(); ws.retire(); live.delete(ws.id); }
+    catch (e) { console.error('could not evict workspace:', e.message); }
+  }
+}
 // The repository a workspace's stack is read from: a PR's own, or the one GitHub named for a checkout's branch.
 const stackRepo = (ws) => ws.rec.kind === 'pr' ? `${ws.rec.owner}/${ws.rec.repo}` : ws.github?.owner ? `${ws.github.owner}/${ws.github.repo}` : null;
 // A read behind a repository's stacks changed what GitHub had said: every page open on that repository asks for its
@@ -202,7 +236,9 @@ export async function openTarget(input, cwd, opts = {}) {
     const hit = blockedBy(null, [`${t.owner}/${t.repo}`.toLowerCase()]);
     if (hit) throw new Blocked(`${t.owner}/${t.repo}`, hit);
     const key = workspaceId(t);
-    let rec = registry.data.workspaces.find((w) => w.kind === 'pr' && workspaceId(w) === key);
+    if (closing.has(key)) await closing.get(key);
+    index();
+    let rec = byKey.get(key);
     const id = rec?.id || registry.data.legacyIds?.[key] || key;
     if (!rec) {
       rec = { id, kind: 'pr', owner: t.owner, repo: t.repo, number: t.number, slug: `${t.owner}/${t.repo}/pull/${t.number}`, createdAt: Date.now() };
@@ -225,12 +261,13 @@ export async function openTarget(input, cwd, opts = {}) {
   const root = fs.realpathSync.native(top);
   const hit = await checkoutBlocked(root);
   if (hit) throw new Blocked(root, hit);
-  let rec = registry.data.workspaces.find((w) => w.kind === 'local' && w.root === root);
+  const key = workspaceId({ kind: 'local', root });
+  index();
+  let rec = byKey.get(key);
   if (!rec) {
     const base = slug(path.basename(root));
     let name = base, k = 2;
-    while (registry.data.workspaces.some((w) => w.slug === `local/${name}`)) name = `${base}-${k++}`;
-    const key = workspaceId({ kind: 'local', root });
+    while (slugs.has(`local/${name}`)) name = `${base}-${k++}`;
     rec = { id: registry.data.legacyIds?.[key] || key, kind: 'local', root, slug: `local/${name}`, createdAt: Date.now() };
     registry.data.workspaces.push(rec);
   }
@@ -244,25 +281,23 @@ export async function openTarget(input, cwd, opts = {}) {
 }
 
 export function get(id) {
-  if (live.has(id)) return live.get(id);
-  const rec = registry.data.workspaces.find((w) => w.id === id);
-  if (!rec) return null;
-  const ws = new Workspace(rec);
-  live.set(id, ws);
+  let ws = live.get(id);
+  if (!ws) {
+    const rec = record(id);
+    if (!rec) return null;
+    ws = new Workspace(rec);
+    live.set(id, ws);
+  }
+  ws.used = Date.now();
   return ws;
 }
-export const bySlug = (s) => { const rec = registry.data.workspaces.find((w) => w.slug.toLowerCase() === String(s).toLowerCase()); return rec ? get(rec.id) : null; };
-export const all = () => registry.data.workspaces.map((r) => get(r.id));
+export function bySlug(s) { index(); const rec = slugs.get(String(s).toLowerCase()); return rec ? get(rec.id) : null; }
 
 export async function close(id) {
   const ws = get(id);
   if (!ws) return false;
-  ws.stopWatching();
-  if (ws.rec.kind === 'pr' && ws.rec.worktree && ws.rec.clone) {
-    await git(ws.rec.clone, ['worktree', 'remove', '--force', ws.rec.worktree]).catch(() => fs.rmSync(ws.rec.worktree, { recursive: true, force: true }));
-    await git(ws.rec.clone, ['worktree', 'prune']).catch(() => {});
-    for (const r of ['head', 'base', 'trunk']) await git(ws.rec.clone, ['update-ref', '-d', `${ws.prRefs}/${r}`]).catch(() => {});
-  }
+  // Flush and relinquish the file before any await. A later job must never save over its successor.
+  ws.retire();
   // Keep old registered workspaces reachable after closing, without guessing who owns an orphaned slug.
   const key = workspaceId(ws.rec);
   if (id !== key) (registry.data.legacyIds ||= {})[key] = id;
@@ -270,6 +305,20 @@ export async function close(id) {
   registry.data.workspaces = registry.data.workspaces.filter((w) => w.id !== id);
   if (registry.data.last === id) registry.data.last = registry.data.workspaces.toSorted((a, b) => (b.openedAt || 0) - (a.openedAt || 0))[0]?.id || null;
   registry.save();
+  if (ws.rec.kind === 'pr') {
+    // Let in-flight fetches settle before cleanup. A reopen waits for that cleanup to finish.
+    const cleanup = Promise.allSettled([...ws.jobs]).then(async () => {
+      const { clone, worktree } = ws.rec;
+      if (!clone) return;
+      if (worktree) {
+        await git(clone, ['worktree', 'remove', '--force', worktree]).catch(() => fs.rmSync(worktree, { recursive: true, force: true }));
+        await git(clone, ['worktree', 'prune']).catch(() => {});
+      }
+      for (const r of ['head', 'base', 'trunk']) await git(clone, ['update-ref', '-d', `${ws.prRefs}/${r}`]).catch(() => {});
+    });
+    closing.set(key, cleanup);
+    try { await cleanup; } finally { closing.delete(key); }
+  }
   return true;
 }
 
@@ -301,8 +350,20 @@ export class Workspace {
     // A PR read on an earlier run is "idle" until a page asks for it; one never read is "preparing".
     this.status = rec.kind === 'pr' ? (rec.pr && rec.clone ? 'idle' : 'preparing') : 'ready';
     this.progress = '';
-    this.once = single();
-    this.serial = serial();
+    this.used = Date.now();
+    this.requests = 0;
+    this.jobs = new Set();
+    this.lifetime = new AbortController();
+    const track = (schedule) => (key, run) => {
+      if (this.review.retired) return Promise.reject(new Error('workspace closed'));
+      const job = schedule(key, run);
+      this.jobs.add(job);
+      const done = () => this.jobs.delete(job);
+      job.then(done, done);
+      return job;
+    };
+    this.once = track(single());
+    this.serial = track(serial());
     this.watch = null;
   }
   get id() { return this.rec.id; }
@@ -313,9 +374,23 @@ export class Workspace {
   // Where git objects are read: the checkout, or the clone the PR was fetched into.
   get gitDir() { return this.rec.kind === 'local' ? this.rec.root : this.rec.clone; }
 
+  remember() {
+    if (!this.meta && !this.review.dirty) return;
+    this.rec.summary = this.summary();
+    registry.save();
+  }
+  retire() {
+    this.review.retire();
+    this.stopWatching();
+    this.lifetime.abort();
+    streams.delete(this);
+    for (const res of this.clients) res.end('event: closed\ndata: {}\n\n');
+    this.clients.clear();
+  }
   summary() {
+    if (this.cachedSummary && this.cachedSummary.openedAt === this.rec.openedAt && this.cachedSummary.status === this.status) return this.cachedSummary;
     const m = this.meta;
-    return {
+    return this.cachedSummary = {
       id: this.id, kind: this.rec.kind, url: this.url, slug: this.rec.slug, openedAt: this.rec.openedAt, status: this.status,
       title: this.rec.kind === 'pr' ? this.rec.pr?.title || `${this.rec.owner}/${this.rec.repo}#${this.rec.number}` : m?.branch || path.basename(this.rec.root || ''),
       repo: this.rec.kind === 'pr' ? `${this.rec.owner}/${this.rec.repo}` : path.basename(this.rec.root || ''),
@@ -338,6 +413,8 @@ export class Workspace {
   }
 
   emit(event, data) {
+    if (this.review.retired) return;
+    if (['review', 'chat', 'github', 'progress'].includes(event)) this.cachedSummary = null;
     const line = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
     for (const res of this.clients) {
       // EventSource reconnects and reads a fresh snapshot. Never queue behind a stalled tab.
@@ -791,6 +868,7 @@ export class Workspace {
       this.contentSig = `${diffSignature(allFiles)}|${diffSignature(wip)}`;
       this.stackSnapshotKey = snapshot?.key;
       this.syncedWatch = watch;
+      this.cachedSummary = null;
       const recovered = this.rec.kind === 'local' && this.status === 'error';
       if (this.rec.kind === 'local') { this.status = 'ready'; this.progress = ''; }
       if (this.rec.kind === 'local' && before && (before.branch !== branch || before.headFull !== head)) {
@@ -957,6 +1035,8 @@ export class Workspace {
 
   // -------------------------------------------------------------- watching (only while a page is open)
   addClient(res) {
+    if (this.review.retired) return res.end('event: closed\ndata: {}\n\n');
+    streams.add(this);
     this.clients.add(res);
     this.startWatching();
     if (this.watch) this.watch.paged = true; // its reads count as current from now (ready)
@@ -970,7 +1050,11 @@ export class Workspace {
   }
   removeClient(res) {
     this.clients.delete(res);
-    if (!this.clients.size) this.stopIfAlone();
+    if (!this.clients.size) {
+      streams.delete(this);
+      this.used = Date.now();
+      if (!this.review.retired) this.stopIfAlone();
+    }
   }
   stopIfAlone() { setTimeout(() => { if (!this.clients.size) this.stopWatching(); }, 30000).unref?.(); }
   // A page is opening a checkout: it asks for the record first and opens its stream a moment later. Watching from now

@@ -78,11 +78,18 @@ function serveFile(res, file) {
 // restart (every update) in under one.
 const RETRY_MS = 500;
 const homeClients = new Set();
-function homeEmit(event, data) { for (const r of homeClients) r.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`); }
+function homeWrite(line) {
+  for (const r of homeClients) if (r.write(line) === false) { homeClients.delete(r); r.destroy(); }
+}
+function homeEmit(event, data) { homeWrite(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`); }
 setInterval(() => {
-  for (const r of homeClients) r.write(': keep-alive\n\n');
-  for (const ws of W.all()) for (const r of ws.clients) r.write(': keep-alive\n\n');
+  const ping = ': keep-alive\n\n';
+  homeWrite(ping);
+  for (const ws of W.streaming()) for (const r of ws.clients) {
+    if (r.write(ping) === false) { ws.removeClient(r); r.destroy(); }
+  }
 }, 20000).unref();
+setInterval(W.evictIdle, 60000).unref();
 
 // The page reloads itself when its own files change (developing loupe).
 let webStamp = 0;
@@ -92,7 +99,7 @@ const lineName = (id, label) => { const l = lineOf(id); return l ? l.replace(/^g
 const modelState = () => ({ models: MODELS.map(([id, label]) => ({ id, label: lineName(id, label), full: label, kind: modelKind(id) })), efforts: EFFORTS, defaults: DEFAULTS });
 function watchWeb() {
   try {
-    fs.watch(WEB, { recursive: true }, (_, file) => { if (String(file || '').startsWith('proto')) return; /* design prototypes are not the app */ webStamp = Date.now(); for (const ws of W.all()) ws.emit('page', {}); homeEmit('page', {}); });
+    fs.watch(WEB, { recursive: true }, (_, file) => { if (String(file || '').startsWith('proto')) return; /* design prototypes are not the app */ webStamp = Date.now(); for (const ws of W.active()) ws.emit('page', {}); homeEmit('page', {}); });
   } catch { /* fine */ }
 }
 
@@ -138,8 +145,8 @@ async function route(req, res, url) {
     }
     // "/" restores the last workspace; "/home" is the launcher; everything else is a workspace URL the page resolves.
     if (p === '/') {
-      const last = W.get(W.registry.data.last);
-      if (last && !url.searchParams.has('home')) { res.writeHead(302, { Location: last.url }); return res.end(); }
+      const last = W.record(W.registry.data.last);
+      if (last && !url.searchParams.has('home')) { res.writeHead(302, { Location: '/' + last.slug }); return res.end(); }
     }
     // The page learns whether it was reached from another site: a link elsewhere may show a workspace that is
     // already open, but opening a new one (a fetch, a clone, a brief) then needs a click here.
@@ -165,7 +172,7 @@ async function route(req, res, url) {
       version: VERSION, boot: BOOT, user: USER, host: HOSTNAME, name: NAME, display: DISPLAY,
       ...modelState(),
       last: W.registry.data.last,
-      workspaces: W.all().map((w) => w.summary()).sort((a, b) => (b.openedAt || 0) - (a.openedAt || 0)),
+      workspaces: W.summaries().sort((a, b) => (b.openedAt || 0) - (a.openedAt || 0)),
       tools: { gh: !!BIN.gh, gopls: !!BIN.gopls, claude: BIN.claude || 'bundled' },
       reach,
       settings: W.settings(),
@@ -183,7 +190,7 @@ async function route(req, res, url) {
       const cwd = typeof b.cwd === 'string' && path.isAbsolute(b.cwd) ? b.cwd : undefined;
       const r = b.block !== undefined ? await W.block(one, cwd) : await W.unblock(one, cwd);
       homeEmit('workspaces', {}); // home redraws: its rows, the PRs it leaves out and its footer all follow the list
-      for (const ws of W.all()) ws.emit('settings', st);
+      for (const ws of W.active()) ws.emit('settings', st);
       return send(res, 200, { ...st, ...r });
     }
     // The list is checked before anything changes, so a bad one leaves every setting as it was.
@@ -192,7 +199,7 @@ async function route(req, res, url) {
     for (const k of ['autoView', 'autoBrief', 'autoNotes']) if (typeof b[k] === 'boolean') st[k] = b[k];
     if (orgs) st.hiddenOrgs = orgs;
     W.registry.save();
-    for (const ws of W.all()) ws.emit('settings', st);
+    for (const ws of W.active()) ws.emit('settings', st);
     return send(res, 200, st);
   }
   // loupe's own updates (update.mjs): what its source has that this copy does not, a short account of it, and taking it
@@ -267,6 +274,8 @@ async function route(req, res, url) {
   if (!m) return send(res, 404, { error: 'not found' });
   const ws = W.get(m[1]);
   if (!ws) return send(res, 404, { error: 'no such workspace' });
+  ws.requests++;
+  res.once('close', () => { ws.requests--; ws.used = Date.now(); });
   const sub = m[2] || '';
   const scope = url.searchParams.get('scope') || 'all';
 
@@ -677,7 +686,7 @@ async function nameChat(ws, conv) {
   const name = await getSessionInfo(conv.linked.sessionId).then((s) => s?.customTitle?.replace(/\s+/g, ' ').trim() || null, () => null);
   if (naming.get(conv.id) !== asked) return;
   naming.delete(conv.id);
-  if (!name || W.get(ws.id) !== ws || ws.review.data.convs[conv.id] !== conv || name.slice(0, 200) === conv.linked.title) return;
+  if (!name || ws.review.retired || ws.review.data.convs[conv.id] !== conv || name.slice(0, 200) === conv.linked.title) return;
   // before `renamed` was kept, a title that is neither the session's nor a default was given here
   if (!conv.renamed && ![conv.linked.title.slice(0, 120), 'Linked session', 'Live session'].includes(conv.title)) conv.renamed = true;
   conv.linked.title = name.slice(0, 200);
@@ -689,7 +698,7 @@ async function nameChat(ws, conv) {
 
 // Live chats follow their session: offline when it leaves live mode, back when it returns.
 function markLive(sessionId, on) {
-  for (const ws of W.all()) {
+  for (const ws of W.active()) {
     let changed = false;
     for (const c of Object.values(ws.review.data.convs)) if (c.linked?.live && c.linked.sessionId === sessionId && !!c.linked.offline === on) { c.linked.offline = !on; changed = true; ws.emit('chat', { conv: c }); }
     if (changed) ws.review.save();
@@ -704,6 +713,8 @@ async function liveAsk(ws, conv, msg, raw) {
     return `${label[0].toUpperCase()}${label.slice(1)} of ${a.path}:\n\`\`\`\n${a.text}\n\`\`\``;
   }).join('\n\n');
   conv.messages.push(answer);
+  const cancel = () => L.cancel(conv.id);
+  ws.lifetime?.signal.addEventListener('abort', cancel, { once: true });
   try {
     ws.review.save();
     ws.emit('message', { conv: conv.id, msg: answer, busy: true });
@@ -714,8 +725,9 @@ async function liveAsk(ws, conv, msg, raw) {
     answer.foot = `${((a.durationMs || Date.now() - answer.at) / 1000).toFixed(1)} s · in the live session`;
   } catch (e) { answer.error = e.message; }
   finally {
+    ws.lifetime?.signal.removeEventListener('abort', cancel);
     answer.pending = false;
-    if (ws.review.data.convs[conv.id] === conv) {
+    if (!ws.review.retired && ws.review.data.convs[conv.id] === conv) {
       ws.review.save();
       ws.emit('message', { conv: conv.id, msg: answer, busy: false });
     }
@@ -725,7 +737,7 @@ async function liveAsk(ws, conv, msg, raw) {
 // what loupe is in the middle of, which a restart would cut off (an update waits for it, as promote.sh does)
 function busyNow() {
   const why = [];
-  for (const ws of W.all()) {
+  for (const ws of W.active()) {
     const d = ws.review?.data || {}, name = ws.rec?.slug || ws.rec?.id;
     if (d.brief?.pending) why.push(`a brief is being written (${name})`);
     if (d.brief?.scene?.pending) why.push(`a scene is being drawn (${name})`);
@@ -795,7 +807,7 @@ export async function start() {
   server.keepAliveTimeout = 65000;
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(PORT, '127.0.0.1', resolve); });
   console.log(`loupe ${VERSION}: http://127.0.0.1:${PORT}  (state in ${STATE_DIR})`);
-  keepModelsCurrent(() => { for (const ws of W.all()) ws.emit('models', modelState()); });
+  keepModelsCurrent(() => { for (const ws of W.active()) ws.emit('models', modelState()); });
   let on80 = false;
   if (!flag('no-80') && process.env.LOUPE_NO_80 !== '1') {
     const s80 = http.createServer(handler);
@@ -816,8 +828,8 @@ export async function start() {
   DISPLAY = !mdnsOn ? `http://127.0.0.1:${PORT}` : HTTPS_ORIGIN || `http://${HOSTNAME}${on80 ? '' : ':' + PORT}`;
   console.log(`open ${DISPLAY}`);
   watchWeb();
-  U.init({ onChange: (v) => { homeEmit('update', v); for (const ws of W.all()) ws.emit('update', v); }, busy: busyNow });
-  const stop = () => { stopAll(); for (const p of mdns) p.kill(); for (const ws of W.all()) ws.review.flush?.(); W.registry.flush(); process.exit(0); };
+  U.init({ onChange: (v) => { homeEmit('update', v); for (const ws of W.active()) ws.emit('update', v); }, busy: busyNow });
+  const stop = () => { stopAll(); for (const p of mdns) p.kill(); for (const ws of W.active()) { ws.remember(); ws.review.flush(); } W.registry.flush(); process.exit(0); };
   process.on('SIGINT', stop);
   process.on('SIGTERM', stop);
   return { on80 };

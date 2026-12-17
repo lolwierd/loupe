@@ -393,7 +393,11 @@ export function ask(ws, conv, msg, { model, effort, scope = 'all', thread = null
   const selected = conversationModel(conv, model);
   conv.modelKind = modelKind(selected);
   const r = running.get(conv.id) || { busy: false, chain: Promise.resolve() };
-  running.set(conv.id, r);
+  if (!running.has(conv.id)) {
+    r.cancel = () => cancel(conv.id);
+    ws.lifetime?.signal.addEventListener('abort', r.cancel, { once: true });
+    running.set(conv.id, r);
+  }
   const effortDefault = conv.modelKind === 'codex' ? pickEffort(conv.effort) : undefined;
   const answer = { id: uid(), role: conv.modelKind, text: '', tools: [], notes: [], at: Date.now(), pending: true, queued: r.busy, model: selected, effort: pickEffort(effort, effortDefault) };
   conv.messages.push(answer);
@@ -486,13 +490,15 @@ export function ask(ws, conv, msg, { model, effort, scope = 'all', thread = null
     }
   };
   const chain = r.chain = r.chain.then(turn, turn).finally(() => {
-    if (r.chain === chain && running.get(conv.id) === r) running.delete(conv.id);
+    if (r.chain !== chain) return;
+    ws.lifetime?.signal.removeEventListener('abort', r.cancel);
+    if (running.get(conv.id) === r) running.delete(conv.id);
   });
   return chain;
 }
 export function cancel(convId) {
   const r = running.get(convId);
-  if (r) { r.cancelled = true; r.abort?.abort(); }
+  if (r) { running.delete(convId); r.cancelled = true; r.abort?.abort(); }
 }
 export function stop(convId) { const r = running.get(convId); r?.abort?.abort(); return !!r?.abort; }
 
@@ -682,9 +688,9 @@ async function analysisRoot(ws, head) {
   return ws.root;
 }
 
-const briefRuns = new Map(); // ws id -> promise
+const briefRuns = new WeakMap(); // a reopened workspace owns its own runs
 export function brief(ws, { model, effort } = {}) {
-  if (briefRuns.has(ws.id)) return briefRuns.get(ws.id);
+  if (briefRuns.has(ws)) return briefRuns.get(ws);
   const p = (async () => {
     ws.review.data.brief = { ...(ws.review.data.brief || {}), pending: true, error: null, step: null };
     // on disk at once, so a promote that checks for work in flight sees a brief from its first second
@@ -758,7 +764,7 @@ ${files.map((f) => f.path).join('\n')}`;
       const now = await ws.files('all', { fresh: true }).catch(() => files);
       const next = carryChatParts(ws.review.data.brief, normalizeGuide(out, files), now);
       ws.review.data.brief = { key, at: Date.now(), ...run, cost, ms, head: m.headFull, ...next };
-      sceneRuns.get(ws.id)?.abort.abort(); // a scene being drawn for the brief before is not wanted now
+      sceneRuns.get(ws)?.abort.abort(); // a scene being drawn for the brief before is not wanted now
       if (next.motion.warranted) queueMicrotask(() => writeScene(ws, next.motion, {}).catch((e) => console.error('loupe: scene:', e)));
     } catch (e) {
       ws.review.data.brief = { ...(ws.review.data.brief || {}), pending: false, error: String(e.message || e), step: null };
@@ -767,8 +773,8 @@ ${files.map((f) => f.path).join('\n')}`;
       await emitBrief(ws); // assembled after its wait, like every other brief the page is sent
     }
     return ws.review.data.brief;
-  })().finally(() => briefRuns.delete(ws.id));
-  briefRuns.set(ws.id, p);
+  })().finally(() => briefRuns.delete(ws));
+  briefRuns.set(ws, p);
   return p;
 }
 
@@ -784,7 +790,7 @@ export async function emitBrief(ws) {
   // one event: the brief, whether it is stale, and what can be undone on it, read together
   ws.emit('brief', { ...b, stale: !!b.key && (!files || contentKey(files) !== b.key), edits: guideEdits(ws.review.data), drops: drops(b) });
 }
-const sceneRuns = new Map();
+const sceneRuns = new WeakMap();
 // a scene's run is long (it reads, then writes a few hundred lines of drawing code at high effort): measured 6 to 13 min
 // on open-source changes, so it gets 25 before it is stopped
 const SCENE_APPEND = 'You make animated explainers of code changes for loupe, each an HTML document of your own (HTML, CSS and JavaScript). Exact to the code, in loupe\'s look. Answer only through the structured output.';
@@ -793,7 +799,7 @@ export function writeScene(ws, plan, { model, effort } = {}) {
   if (!b0?.key || b0.pending) return Promise.resolve(null); // not while the guide it belongs to is written again
   // a scene belongs to one brief (its at is the brief's generation): asked again for the same one, the run in hand
   // answers; for a newer one, the old run stops, so its scene never lands on a brief it was not written for
-  const cur = sceneRuns.get(ws.id);
+  const cur = sceneRuns.get(ws);
   if (cur && cur.gen === b0.at) return cur.p;
   cur?.abort.abort();
   // abort: stopped, or a newer brief (a run is never cut off for time: what it has spent would be thrown away)
@@ -899,8 +905,8 @@ export function writeScene(ws, plan, { model, effort } = {}) {
       const b = ws.review.data.brief;
       if (b?.at === gen && b.scene?.pending) { b.scene = { ...b.scene, pending: false, step: null, error: b.scene.error || 'stopped' }; ws.review.save(); emitBrief(ws); }
     }
-  })().finally(() => { if (sceneRuns.get(ws.id) === entry) sceneRuns.delete(ws.id); });
-  sceneRuns.set(ws.id, entry);
+  })().finally(() => { if (sceneRuns.get(ws) === entry) sceneRuns.delete(ws); });
+  sceneRuns.set(ws, entry);
   return entry.p;
 }
 
@@ -1024,7 +1030,7 @@ async function requestNotes(ws, run, abort, prompt, schema) {
   throw new Error('Claude returned no file notes');
 }
 
-const notesRuns = new Map();
+const notesRuns = new WeakMap();
 // A batch that failed is asked again by itself after ten minutes, then after an hour, then not again for the same
 // change: each try is a model run, and one that failed three times (a schema it will not fill, turns that run out) fails
 // the next too. Kept with the review, so a restart or a promote does not try again at once. A change with other
@@ -1071,12 +1077,12 @@ export async function notes(ws, { model, effort, again = false, expectedKey } = 
     active.queued = { run, options: { ...options, again: true }, request };
     return { started: true, queued: true };
   };
-  const active = notesRuns.get(ws.id);
+  const active = notesRuns.get(ws);
   if (active && expectedKey === undefined) return queue(active);
 
   const plan = await notesPlan(ws, options);
   if (!plan.targets) return plan;
-  const running = notesRuns.get(ws.id);
+  const running = notesRuns.get(ws);
   if (running) return queue(running);
   // Another run can have saved notes while this request was reading the file list.
   const previous = ws.review.data.notes;
@@ -1084,10 +1090,10 @@ export async function notes(ws, { model, effort, again = false, expectedKey } = 
   if (!targets.length) return { started: false };
 
   const slot = { model: run.model, queued: null };
-  notesRuns.set(ws.id, slot);
+  notesRuns.set(ws, slot);
   async function drain() {
     await runNotes(ws, run, plan, targets, previous, request);
-    while (slot.queued) {
+    while (slot.queued && !ws.review.retired) {
       const queued = slot.queued;
       const next = await notesPlan(ws, queued.options);
       if (slot.queued !== queued) continue;
@@ -1098,7 +1104,7 @@ export async function notes(ws, { model, effort, again = false, expectedKey } = 
       }
     }
   }
-  drain().finally(() => notesRuns.delete(ws.id)).catch((e) => console.error('loupe: file notes:', e));
+  drain().finally(() => notesRuns.delete(ws)).catch((e) => console.error('loupe: file notes:', e));
   return { started: true };
 }
 
