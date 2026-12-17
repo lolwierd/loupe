@@ -390,7 +390,7 @@ async function route(req, res, url) {
   if (method === 'POST' && sub === '/viewed') {
     const b = await readBody(req);
     const list = Array.isArray(b.files) ? b.files : [b];
-    for (const x of list) if (safeRel(x.path) && typeof x.blob === 'string') ws.setViewed(x.path, x.blob, !!x.viewed);
+    ws.markFiles(list.filter((x) => safeRel(x?.path) && typeof x.blob === 'string'));
     return send(res, 200, { ok: true });
   }
   if (method === 'POST' && sub === '/threads') {

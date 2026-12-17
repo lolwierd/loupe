@@ -19,13 +19,14 @@ const isGo = (p) => p.endsWith('.go');
 // Viewed is keyed to this diff of the file (old content to new); marks made before 20 Nov 11:00 were keyed to
 // the new content alone and still count until the file changes.
 export const viewKey = (f) => `${f.oldBlob || '0'}..${f.blob || 'gone'}`;
+const marks = (map, p) => map && Object.hasOwn(map, p) ? map[p] : [];
 const legacyKey = (f) => f.blob || `gone:${f.oldBlob}`;
 // Tests and generated files count as viewed until you untick one (the daemon's autoView setting).
 export const autoViewed = (f) => !!S.app?.settings?.autoView && (f.kind === 'test' || f.kind === 'generated');
 // viewed only because tests and generated files count as viewed (you never ticked it)
-export const countedOnly = (f) => autoViewed(f) && isViewed(f) && !(S.review.viewed[f.path] || []).some((k) => k === viewKey(f) || k === legacyKey(f));
-export const isViewed = (f) => { const v = S.review.viewed[f.path] || []; return v.includes(viewKey(f)) || v.includes(legacyKey(f)) || (autoViewed(f) && !(S.review.unviewed?.[f.path] || []).includes(viewKey(f))); };
-export const isStale = (f) => !!S.review.viewed[f.path]?.length && !isViewed(f);
+export const countedOnly = (f) => autoViewed(f) && isViewed(f) && !(marks(S.review.viewed, f.path)).some((k) => k === viewKey(f) || k === legacyKey(f));
+export const isViewed = (f) => { const v = marks(S.review.viewed, f.path); return v.includes(viewKey(f)) || v.includes(legacyKey(f)) || (autoViewed(f) && !(marks(S.review.unviewed, f.path)).includes(viewKey(f))); };
+export const isStale = (f) => !!marks(S.review.viewed, f.path).length && !isViewed(f);
 // The lines a file asks you to read, as every count of what is left counts them: its changed lines that hold a letter or
 // a digit (the daemon's codeLines; git's +N -M when it has none). The header's +N -M stay git's, as on GitHub.
 export const lines = (f) => f.codeLines ?? f.added + f.deleted;
@@ -728,9 +729,9 @@ export async function setViewed(p, on) {
   const key = viewKey(f);
   S.review.unviewed ||= {};
   for (const [map, add] of [[S.review.viewed, on], [S.review.unviewed, !on]]) {
-    const list = (map[p] || []).filter((b) => b !== key);
+    const list = marks(map, p).filter((b) => b !== key && b !== legacyKey(f));
     if (add) list.push(key);
-    if (list.length) map[p] = list; else delete map[p];
+    if (list.length) Object.defineProperty(map, p, { value: list, enumerable: true, configurable: true, writable: true }); else delete map[p];
   }
   // viewed folds the file away; unviewed opens it again, since you are going back to read it
   toggleFold(p, on);

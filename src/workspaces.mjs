@@ -269,6 +269,7 @@ export class Workspace {
   constructor(rec) {
     this.rec = rec;
     this.review = new JsonFile(path.join(STATE_DIR, 'ws', rec.id, 'review.json'), () => ({ viewed: {}, threads: [], convs: {}, chats: [], brief: null, seenHead: null }));
+    for (const key of ['viewed', 'unviewed']) this.review.data[key] = Object.assign(Object.create(null), this.review.data[key]);
     // Work that was in flight when the daemon stopped will never finish: say so, on disk too (promote.sh reads it there
     // to know whether loupe is busy, and a stale "being written" would hold every promote off)
     let interrupted = false;
@@ -328,7 +329,10 @@ export class Workspace {
 
   emit(event, data) {
     const line = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
-    for (const res of this.clients) res.write(line);
+    for (const res of this.clients) {
+      // EventSource reconnects and reads a fresh snapshot. Never queue behind a stalled tab.
+      if (res.write(line) === false) { this.removeClient(res); res.destroy(); }
+    }
   }
   setProgress(text) { this.progress = text; this.emit('progress', { status: this.status, text, pr: this.openingPr() }); }
   // what the page can draw of a change still opening (its record is answered only once it is ready): the pull
@@ -894,15 +898,23 @@ export class Workspace {
   }
   viewKey(f) { return viewKey(f); }
   wasViewed(f) { return !!this.review.data.viewed[f.path]?.length && !this.isViewed(f); }
-  setViewed(p, blob, on) {
-    const d = this.review.data;
-    d.unviewed ||= {};
-    const put = (map, add) => { const list = (map[p] || []).filter((b) => b !== blob); if (add) list.push(blob); if (list.length) map[p] = list.slice(-6); else delete map[p]; };
-    put(d.viewed, on);
-    put(d.unviewed, !on);
-    if (on && this.meta?.headFull) d.seenHead = this.meta.headFull;
+  setViewed(p, blob, on) { this.markFiles([{ path: p, blob, viewed: on }]); }
+  markFiles(files) {
+    const d = this.review.data, changes = new Map();
+    for (const { path: p, blob, viewed } of files) {
+      const [old, next] = blob.split('..');
+      const legacy = next === 'gone' ? 'gone:' + old : next;
+      for (const [map, add] of [[d.viewed, viewed], [d.unviewed, !viewed]]) {
+        const list = (map[p] || []).filter((b) => b !== blob && b !== legacy);
+        if (add) list.push(blob);
+        if (list.length) map[p] = list.slice(-6); else delete map[p];
+      }
+      if (viewed && this.meta?.headFull) d.seenHead = this.meta.headFull;
+      changes.set(p, { path: p, viewed: d.viewed[p], unviewed: d.unviewed[p] });
+    }
+    if (!changes.size) return;
     this.review.save();
-    this.emit('review', { viewed: d.viewed, unviewed: d.unviewed });
+    this.emit('review', { marks: [...changes.values()], seenHead: d.seenHead });
   }
   leftFor(files) {
     if (!files) return null;

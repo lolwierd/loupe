@@ -640,15 +640,18 @@ function listenWs() {
   });
   on('settings', (st) => { S.app.settings = st; for (const f of S.files) updateCard(f.path); progress(); maybeAutoNotes(); });
   on('review', (d) => {
-    const before = S.review.viewed, unviewed = S.review.unviewed;
-    if (d.viewed) S.review.viewed = d.viewed;
-    if (d.unviewed) S.review.unviewed = d.unviewed;
+    const files = d.marks || [];
+    if ('seenHead' in d) S.review.seenHead = d.seenHead;
+    for (const mark of files) {
+      for (const key of ['viewed', 'unviewed']) {
+        const map = S.review[key] ||= Object.create(null);
+        if (mark[key]) Object.defineProperty(map, mark.path, { value: mark[key], enumerable: true, configurable: true, writable: true });
+        else delete map[mark.path];
+      }
+      if (S.byPath.has(mark.path)) updateCard(mark.path);
+    }
     if ('verdict' in d) { S.review.verdict = d.verdict; if (S.tab === 'overview') renderPanel(); } // your verdict, sent from another page too
     if (d.checks) { S.review.checks = d.checks; for (const b of $$('.gck')) { const on = !!d.checks[b.dataset.key]; b.classList.toggle('on', on); b.setAttribute('aria-pressed', String(on)); } }
-    const same = (a = [], b = []) => a.length === b.length && a.every((value, i) => value === b[i]);
-    const files = S.files.filter(({ path }) => !same(before[path], S.review.viewed[path]) ||
-      !same(unviewed?.[path], S.review.unviewed?.[path]));
-    for (const f of files) updateCard(f.path);
     if (files.length || d.checks || 'verdict' in d) progress(files.length === 1 && !d.checks ? files[0].path : null);
   });
   on('thread', (d) => {
