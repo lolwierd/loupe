@@ -12,7 +12,7 @@ const log = path.join(tmp, 'argv');
 // What GitHub holds now, for the one read a write makes first (actions.mjs freshReviewTarget): the PR's head and state
 // and your pending review. Without it, the read is answered as GitHub pages reviews (the scan test below).
 const holds = path.join(tmp, 'gh-pr.json'), offline = path.join(tmp, 'gh-offline');
-const ghHolds = ({ head = 'head', state = 'OPEN', review = null, base = null, verdict = null } = {}) => fs.writeFileSync(holds, JSON.stringify({ head, state, review, base, verdict }));
+const ghHolds = ({ head = 'head', state = 'OPEN', review = null, base = null, verdict = null, viewer = 'me' } = {}) => fs.writeFileSync(holds, JSON.stringify({ head, state, review, base, verdict, viewer }));
 const unconfirmed = path.join(tmp, 'gh-unconfirmed'); // a resolve GitHub answers without saying where the thread stands
 afterEach(() => { for (const f of [holds, offline, unconfirmed]) fs.rmSync(f, { force: true }); });
 fs.writeFileSync(process.env.LOUPE_GH, `#!/usr/bin/env node
@@ -23,13 +23,14 @@ if (process.argv.slice(2).some((a) => a.startsWith('repos/') && a.endsWith('/rev
 const values = Object.fromEntries(process.argv.slice(2).filter(a => a.includes('=')).map(a => [a.slice(0, a.indexOf('=')), a.slice(a.indexOf('=') + 1)]));
 const page = (nodes, endCursor = null) => ({ nodes, pageInfo: { hasNextPage: !!endCursor, endCursor } });
 const c = (id) => ({ id, body: id, path: 'file', originalLine: 2, outdated: true });
+if (process.argv[3] === 'user') { console.log('me'); process.exit(0); }
 let data;
 if (values.query?.includes('reviews(first:') && fs.existsSync(${JSON.stringify(holds)})) {
   const h = JSON.parse(fs.readFileSync(${JSON.stringify(holds)}, 'utf8'));
-  const mine = h.review && { id: h.review.id, viewerDidAuthor: true, body: '', comments: page((h.review.comments || []).map((x) => ({ id: x.nodeId, databaseId: x.id, body: x.body, path: x.path, line: x.line, outdated: !!x.outdated }))) };
+  const mine = h.review && { id: h.review.id, viewerDidAuthor: true, body: h.review.body || '', comments: page((h.review.comments || []).map((x) => ({ id: x.nodeId, databaseId: x.id, body: x.body, path: x.path, line: x.line, outdated: !!x.outdated }))) };
   // your latest approval, then (newer) a comment-only review: the approval is still the verdict
   const opinions = h.verdict ? [{ author: { login: 'me' }, state: 'APPROVED', submittedAt: '2026-11-27T00:00:00Z', commit: { oid: h.verdict } }, { author: { login: 'someone' }, state: 'CHANGES_REQUESTED', submittedAt: '2026-11-27T01:00:00Z', commit: { oid: h.verdict } }] : [];
-  data = { viewer: { login: 'me' }, repository: { pullRequest: { id: 'PR', headRefOid: h.head, baseRefName: h.base, state: h.state, latestOpinionatedReviews: { nodes: opinions }, reviews: page(mine ? [mine] : []) } } };
+  data = { viewer: { login: h.viewer }, repository: { pullRequest: { id: 'PR', headRefOid: h.head, baseRefName: h.base, state: h.state, latestOpinionatedReviews: { nodes: opinions }, reviews: page(mine ? [mine] : []) } } };
 } else if (values.query?.includes('reviews(first:')) {
   const reviews = values.after === 'reviews'
     ? page([{ id: 'mine', viewerDidAuthor: true, comments: page([c('first')], 'comments') }])
@@ -52,7 +53,7 @@ const { ACTIONS } = await import('../src/actions.mjs');
 function workspace() {
   return {
     rec: { kind: 'pr' }, meta: { headFull: 'head' },
-    github: { owner: 'owner', repo: 'repo', number: 1, pr: { state: 'OPEN', headRefOid: 'head' }, prId: 'PR' },
+    github: { owner: 'owner', repo: 'repo', number: 1, pr: { state: 'OPEN', headRefOid: 'head', viewer: 'me' }, prId: 'PR' },
     async fetchGithub() { return this.github; },
     async hunks() { return { hunks: [{ oldStart: 1, oldLines: 3, newStart: 1, newLines: 3 }] }; },
     emit() {},
@@ -101,8 +102,9 @@ test('resolve and reopen refuse a thread already there, and otherwise send one w
     ws.fetchGithub = () => { read++; return new Promise(() => {}); }; // the full read never lands: the answer must not wait for it
     await ACTIONS.resolve.run(ws, payload, guard);
     const calls = fs.readFileSync(log, 'utf8').trim().split('\n').slice(before).map(JSON.parse);
-    assert.equal(calls.length, 1);
-    assert.ok(calls[0].some((a) => a.includes(resolved ? 'resolveReviewThread' : 'unresolveReviewThread')));
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0][1], 'user');
+    assert.ok(calls[1].some((a) => a.includes(resolved ? 'resolveReviewThread' : 'unresolveReviewThread')));
     assert.equal(ws.github.threads[0].resolved, resolved);
     assert.equal(read, 1); // asked for, behind the answer
   }
@@ -181,6 +183,7 @@ test('adding a comment refuses a response that never created the pending review'
 test('review threads send integers as typed fields and preserve string bodies', async () => {
   const ws = workspace();
   ws.github.pending = draft;
+  ghHolds({ review: draft });
   for (const startLine of [undefined, 1]) {
     const payload = { path: 'file', line: 2, startLine, body: '123', side: 'old' };
     const { guard } = await ACTIONS.reviewcomment.preview(ws, payload);
@@ -335,4 +338,33 @@ test('a checkout that moved to another branch does not send to the PR loupe stil
   const { guard } = await ACTIONS.review.preview(ws, approval);
   git('checkout', '-q', '-b', 'elsewhere');
   await assert.rejects(ACTIONS.review.run(ws, approval, guard), /another branch/);
+});
+
+test('a checkout verdict needs the displayed commit locally and on GitHub', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const root = fs.mkdtempSync(path.join(tmp, 'local-'));
+  const git = (...a) => execFileSync('git', ['-C', root, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...a]).toString().trim();
+  git('init', '-q', '-b', 'topic');
+  git('commit', '--allow-empty', '-qm', 'first');
+  const ws = workspace();
+  Object.assign(ws.rec, { kind: 'local', root });
+  const head = ws.meta.headFull = git('rev-parse', 'HEAD');
+  await assert.rejects(ACTIONS.review.preview(ws, approval), /diff/);
+  ws.github.pr.headRefOid = head;
+  await assert.rejects(ACTIONS.review.preview(ws, { ...approval, displayedHead: 'old' }), /diff/);
+  const { guard } = await ACTIONS.review.preview(ws, approval);
+  ghHolds({ head });
+  git('commit', '--allow-empty', '-qm', 'second');
+  await assert.rejects(ACTIONS.review.run(ws, approval, guard), /checkout moved/);
+});
+
+test('a changed account or pending summary stops submission', async () => {
+  const ws = workspace();
+  ws.github.pending = { ...draft, body: 'before' };
+  const { guard } = await ACTIONS.review.preview(ws, approval);
+  ghHolds({ review: ws.github.pending, viewer: 'another' });
+  await assert.rejects(ACTIONS.review.run(ws, approval, guard), /account/);
+  ghHolds({ review: { ...draft, body: 'after' } });
+  await assert.rejects(ACTIONS.review.run(ws, approval, guard), /summary changed/);
+  await assert.rejects(ACTIONS.review.preview(ws, { ...approval, pendingBody: 'older' }), /summary changed/);
 });

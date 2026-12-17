@@ -238,6 +238,7 @@ async function loadFiles(reason) {
   const same = drawn && S.comparison === comparison && S.filesKey === files.key && S.untrackedSkipped === (files.untrackedSkipped || 0);
   const spot = drawn && !same ? scrollSpot() : null;
   if (S.comparison && S.comparison !== comparison) clearReturns();
+  S.displayedHead = files.displayedHead;
   S.comparison = comparison; S.filesKey = files.key;
   S.rangeKey = files.scope;
   S.untrackedSkipped = files.untrackedSkipped || 0;

@@ -97,7 +97,7 @@ const SHEETS = {
         refreshSoon();
       });
     },
-    payload: (c) => ({ event: c.opts.event, body: reviewDraft() }),
+    payload: (c) => ({ event: c.opts.event, body: reviewDraft(), displayedHead: c.opts.displayedHead, pendingBody: c.opts.pendingBody }),
     after(r, c, payload) { S.reviewDraft = undefined; if (payload.event === 'APPROVE') hooks.stamp?.({ head: r.head, at: Date.now() }); },
   },
   commit: {
@@ -198,7 +198,10 @@ export function openSheet(kind, opts = {}) {
   if (kind === 'review') {
     if (S.github?.pr?.state !== 'OPEN') return;
     if (!opts.event || reviewEventBlock(S.github.pr, opts.event)) opts = { ...opts, event: 'COMMENT' };
-    S.reviewDraft ??= reviewDraft();
+    const pendingBody = S.github.pending?.body || '';
+    const source = JSON.stringify([S.id, S.github.number, S.github.pending?.id, pendingBody]);
+    if (S.reviewSource !== source) { S.reviewDraft = pendingBody; S.reviewSource = source; }
+    opts = { ...opts, displayedHead: S.displayedHead || null, pendingBody };
   }
   if ((kind === 'commit' || kind === 'openpr') && !S.ship?.wip) { loadShip().then(() => S.ship?.wip && openSheet(kind, opts)); return; }
   if (kind === 'commit' && cur?.kind !== 'commit') S.shipAmend = false;

@@ -287,10 +287,11 @@ async function route(req, res, url) {
 
   if (method === 'GET' && sub === '/files') {
     const r = ws.captureRange(scope);
+    const displayedHead = r.commit || ws.meta.headFull;
     const files = await ws.files(r);
     if (files.length >= 24) primeHighlight(files.find((f) => !f.binary && f.kind === 'code')?.path);
     return send(res, 200, {
-      scope: r.key, old: r.old, new: r.new === WORKTREE ? 'worktree' : r.new, key: W.contentKey(files),
+      displayedHead, scope: r.key, old: r.old, new: r.new === WORKTREE ? 'worktree' : r.new, key: W.contentKey(files),
       files: files.map((f) => ({ ...f, viewed: ws.isViewed(f), changedSinceViewed: ws.wasViewed(f) })),
       left: ws.leftFor(files), totals: W.totalsOf(files), untrackedSkipped: files.untrackedSkipped || 0,
     });

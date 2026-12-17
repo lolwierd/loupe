@@ -68,20 +68,24 @@ const seenComments = (comments) => JSON.stringify((comments || []).map((c) => [c
 async function freshReviewTarget(ws, guard) {
   const t = sameTarget(ws, guard);
   // and, on a checkout, which branch it is on now (loupe's copy of the PR can still be the last branch's)
-  const [fresh, branch] = await Promise.all([GH.pendingReview(t.owner, t.repo, t.number).catch(() => null),
-    ws.rec.kind === 'local' ? g(ws, ['symbolic-ref', '--short', '-q', 'HEAD']).then((x) => x.trim(), () => '') : null]);
+  const [fresh, branch, localHead] = await Promise.all([GH.pendingReview(t.owner, t.repo, t.number).catch(() => null),
+    ws.rec.kind === 'local' ? g(ws, ['symbolic-ref', '--short', '-q', 'HEAD']).then((x) => x.trim(), () => '') : null,
+    ws.rec.kind === 'local' && guard.head ? g(ws, ['rev-parse', '--verify', 'HEAD']).then((x) => x.trim(), () => '') : null]);
   sameTarget(ws, guard); // the page may have moved to another PR while that was read
   if (target(ws).number !== t.number) throw fail('this would now go to another PR: look again');
   if (!fresh) throw fail('GitHub could not confirm your pending review: try again');
   const moved = (why) => { ws.fetchGithub(true).catch(() => {}); return fail(why); };
   if (branch !== null && t.pr.headRefName && branch !== t.pr.headRefName) throw moved('this checkout is on another branch now: look again');
+  if (localHead !== null && localHead !== guard.head) throw moved('the checkout moved since the preview: look again');
+  if (!guard.viewer || guard.viewer !== fresh.viewer) throw moved('the GitHub account changed: check the review again');
   if (fresh.state && fresh.state !== 'OPEN') throw moved(`#${t.number} is ${fresh.state.toLowerCase()} now`);
-  if (guard.head && fresh.head && fresh.head !== guard.head) throw moved('the PR has new commits since the preview: look again');
+  if (guard.head && fresh.head !== guard.head) throw moved('the PR has new commits since the preview: look again');
   // a retargeted PR keeps its head but compares against another branch: what you read (and where a line can go) moved.
   // The branch the preview pinned, not loupe's copy (a refresh may have seen the retarget already); its tip moving
   // (new commits on main) changes nothing you read.
   if (guard.base && fresh.base && fresh.base !== guard.base) throw moved('the PR\'s base branch changed since the preview: look again');
   if ('review' in guard && (guard.review ?? null) !== (fresh.review?.id ?? null)) throw moved('your pending review changed on GitHub since the preview: look at it again');
+  if ('pendingBody' in guard && guard.pendingBody !== (fresh.review?.body || '')) throw moved('your pending summary changed on GitHub: look again');
   if ('comments' in guard && guard.comments !== seenComments(fresh.review?.comments)) throw moved('your pending review\'s comments changed on GitHub since the preview: look at them again');
   if (guard.event && guard.event !== 'COMMENT' && fresh.viewerReview?.head === guard.head && fresh.viewerReview?.event === guard.event) {
     throw moved(guard.event === 'APPROVE' ? 'you already approved this commit' : 'you already requested changes on this commit');
@@ -101,13 +105,14 @@ function landed(ws, change, t) {
 
 const review = {
   modal: true,
-  async preview(ws, { event, body = '' }) {
+  async preview(ws, { event, body = '', displayedHead = ws.meta?.headFull, pendingBody }) {
     const t = target(ws);
     if (!Object.hasOwn(EVENTS, event)) throw fail('choose Comment, Request changes or Approve', 400);
     if (t.pr.state !== 'OPEN') throw fail(`#${t.number} is ${t.pr.state.toLowerCase()}`);
     if (event !== 'COMMENT' && t.pr.viewerIsAuthor) throw fail('GitHub does not let you approve or request changes on your own pull request');
     const head = t.pr.headRefOid;
-    if (ws.rec.kind === 'pr' && ((ws.meta?.headFull && head && ws.meta.headFull !== head) || (ws.meta?.base && t.pr.baseRefName && ws.meta.base !== t.pr.baseRefName))) throw fail('the PR has moved: wait for its diff to load, then look again');
+    if (!head || !t.pr.viewer || displayedHead !== head || ws.meta?.headFull !== head) throw fail('the PR or account has moved: wait for its diff to load, then look again');
+    if (ws.rec.kind === 'pr' && ws.meta?.base && t.pr.baseRefName && ws.meta.base !== t.pr.baseRefName) throw fail('the PR has moved: wait for its diff to load, then look again');
     if (head && t.pr.viewerReview?.head === head && t.pr.viewerReview.event === event) {
       throw fail(event === 'APPROVE' ? 'you already approved this commit' : 'you already requested changes on this commit');
     }
@@ -115,6 +120,7 @@ const review = {
     if (!ws.github?.pr || ws.github.number !== t.number) throw fail('this would now go to another PR: look again'); // a branch switch meanwhile
     if (ws.github.pendingError) throw fail('GitHub could not confirm your pending review: try again');
     const pend = ws.github.pending;
+    if (pendingBody !== undefined && pendingBody !== (pend?.body || '')) throw fail('your pending summary changed on GitHub: reopen the review');
     const comments = pend?.comments || [];
     if (event !== 'APPROVE' && !body.trim() && !comments.length) throw fail(`GitHub needs a summary for ${EVENTS[event]}: write one above`, 400);
     return {
@@ -129,13 +135,13 @@ const review = {
       ],
       warnings: comments.filter((c) => c.outdated).map((c) => `${where(c)} is outdated: the PR moved after you wrote it.`),
       // what the confirm showed: the summary and the pending comments, so a comment added elsewhere since is seen first
-      guard: { head, repo: `${t.owner}/${t.repo}`, number: t.number, summary: body.trim(), event, base: t.pr.baseRefName || null, comments: seenComments(comments), review: pend?.id || null },
+      guard: { head, viewer: t.pr.viewer, pendingBody: pend?.body || '', repo: `${t.owner}/${t.repo}`, number: t.number, summary: body.trim(), event, base: t.pr.baseRefName || null, comments: seenComments(comments), review: pend?.id || null },
     };
   },
   async run(ws, payload, guard) {
     const { t } = await freshReviewTarget(ws, guard);
     const pv = await this.preview(ws, payload);
-    if (pv.guard.summary !== guard.summary || pv.guard.event !== guard.event || pv.guard.comments !== guard.comments || pv.guard.review !== guard.review) throw fail('your review changed since the preview (a comment added or removed): look again, then submit');
+    if (pv.guard.head !== guard.head || pv.guard.viewer !== guard.viewer || pv.guard.pendingBody !== guard.pendingBody || pv.guard.summary !== guard.summary || pv.guard.event !== guard.event || pv.guard.comments !== guard.comments || pv.guard.review !== guard.review) throw fail('your review changed since the preview (a comment added or removed): look again, then submit');
     const body = payload.body?.trim() || null;
     // head: the commit GitHub gave the review. A review sent here is on the head the preview pinned; a pending one is on
     // the commit it began on, which only GitHub's answer says (none, if it does not: then no verdict is kept)
@@ -178,7 +184,7 @@ const reviewcomment = {
     const t = target(ws);
     if (!String(payload.body || '').trim()) throw fail('write the comment first', 400);
     const place = await commentPlace(ws, t, payload);
-    return { title: `Add to your review of ${t.full}`, where: 'on GitHub, pending: only you see it until you submit the review', confirm: 'Add', items: [`At ${where(place)}: “${clip(payload.body, 200)}”`], guard: { repo: `${t.owner}/${t.repo}`, number: t.number, head: t.pr.headRefOid, base: t.pr.baseRefName || null } };
+    return { title: `Add to your review of ${t.full}`, where: 'on GitHub, pending: only you see it until you submit the review', confirm: 'Add', items: [`At ${where(place)}: “${clip(payload.body, 200)}”`], guard: { viewer: t.pr.viewer, repo: `${t.owner}/${t.repo}`, number: t.number, head: t.pr.headRefOid, base: t.pr.baseRefName || null } };
   },
   async run(ws, payload, guard) {
     const { t, fresh } = await freshReviewTarget(ws, guard);
@@ -218,7 +224,7 @@ const dropcomment = {
     const t = target(ws);
     const c = (ws.github.pending?.comments || []).find((x) => x.nodeId === nodeId);
     if (!c) throw fail('that comment is not in your pending review any more');
-    return { title: `Delete your pending comment at ${where(c)}`, where: 'on GitHub', confirm: 'Delete', tone: 'danger', items: [`“${clip(c.body, 200)}”`], guard: { repo: `${t.owner}/${t.repo}`, number: t.number } };
+    return { title: `Delete your pending comment at ${where(c)}`, where: 'on GitHub', confirm: 'Delete', tone: 'danger', items: [`“${clip(c.body, 200)}”`], guard: { viewer: t.pr.viewer, repo: `${t.owner}/${t.repo}`, number: t.number } };
   },
   async run(ws, { nodeId }, guard) {
     const { t, fresh } = await freshReviewTarget(ws, guard);
@@ -235,14 +241,22 @@ const dropcomment = {
 };
 
 // ------------------------------------------------------------------ the small GitHub writes
+async function checkedTarget(ws, guard) {
+  const viewer = await GH.viewer().catch(() => null);
+  if (!viewer || viewer !== guard?.viewer) {
+    ws.fetchGithub(true).catch(() => {});
+    throw fail('GitHub could not confirm the same account: look again');
+  }
+  return sameTarget(ws, guard);
+}
 const comment = {
   async preview(ws, { body }) {
     const t = target(ws);
     if (!String(body || '').trim()) throw fail('write the comment first', 400);
-    return { title: `Comment on ${t.full}`, where: `on GitHub, as ${t.pr.viewer || 'you'}`, confirm: 'Comment', items: [`“${clip(body, 300)}”`], guard: { repo: `${t.owner}/${t.repo}`, number: t.number } };
+    return { title: `Comment on ${t.full}`, where: `on GitHub, as ${t.pr.viewer || 'you'}`, confirm: 'Comment', items: [`“${clip(body, 300)}”`], guard: { viewer: t.pr.viewer, repo: `${t.owner}/${t.repo}`, number: t.number } };
   },
   async run(ws, { body }, guard) {
-    const t = sameTarget(ws, guard);
+    const t = await checkedTarget(ws, guard);
     const r = await ghPost(`repos/${t.owner}/${t.repo}/issues/${t.number}/comments`, { body: String(body).trim() });
     landed(ws, (g) => (g.pr && !(g.pr.timeline || []).some((x) => x.url && x.url === r.html_url) ? { pr: { ...g.pr, timeline: [...(g.pr.timeline || []), { kind: 'comment', id: r.node_id || String(r.id), author: r.user?.login || g.pr.viewer, body: r.body ?? String(body).trim(), at: r.created_at || new Date().toISOString(), url: r.html_url }] } } : {}), t);
     return { message: `Commented on ${t.full}.`, url: r.html_url };
@@ -254,10 +268,10 @@ const reply = {
     const th = (ws.github.threads || []).find((x) => x.comments[0]?.id === commentId);
     if (!th) throw fail('that thread is not on the PR any more');
     if (!String(body || '').trim()) throw fail('write the reply first', 400);
-    return { title: `Reply on ${th.path}`, where: `on GitHub, as ${t.pr.viewer || 'you'}`, confirm: 'Reply', items: [`“${clip(body, 300)}”`], guard: { repo: `${t.owner}/${t.repo}`, number: t.number } };
+    return { title: `Reply on ${th.path}`, where: `on GitHub, as ${t.pr.viewer || 'you'}`, confirm: 'Reply', items: [`“${clip(body, 300)}”`], guard: { viewer: t.pr.viewer, repo: `${t.owner}/${t.repo}`, number: t.number } };
   },
   async run(ws, { commentId, body }, guard) {
-    const t = sameTarget(ws, guard);
+    const t = await checkedTarget(ws, guard);
     await this.preview(ws, { commentId, body });
     const r = await ghPost(`repos/${t.owner}/${t.repo}/pulls/${t.number}/comments/${Number(commentId)}/replies`, { body: String(body).trim() });
     landed(ws, (g) => ({ threads: (g.threads || []).map((th) => (th.comments[0]?.id === commentId && !th.comments.some((x) => x.id === r.id)
@@ -274,12 +288,10 @@ const resolve = {
     if (th.resolved === resolved) throw fail(resolved ? 'that thread is already resolved' : 'that thread is already open');
     if (resolved ? !th.canResolve : !th.canUnresolve) throw fail(`GitHub does not let you ${resolved ? 'resolve' : 'reopen'} that thread`);
     const t = target(ws);
-    return { title: `${resolved ? 'Resolve' : 'Reopen'} the thread on ${th.path}`, where: 'on GitHub', confirm: resolved ? 'Resolve' : 'Reopen', items: [], guard: { repo: `${t.owner}/${t.repo}`, number: t.number } };
+    return { title: `${resolved ? 'Resolve' : 'Reopen'} the thread on ${th.path}`, where: 'on GitHub', confirm: resolved ? 'Resolve' : 'Reopen', items: [], guard: { viewer: t.pr.viewer, repo: `${t.owner}/${t.repo}`, number: t.number } };
   },
-  // No read in front of it: resolving a thread that is already resolved (or reopening an open one) changes nothing on
-  // GitHub, and GitHub's answer says where the thread now stands.
   async run(ws, { threadId, resolved }, guard) {
-    const t = sameTarget(ws, guard);
+    const t = await checkedTarget(ws, guard);
     await this.preview(ws, { threadId, resolved });
     const out = JSON.parse(await gh(['api', 'graphql', '-f', `query=${resolved ? RESOLVE : UNRESOLVE}`, '-f', `id=${threadId}`]) || '{}');
     if (out.errors?.length) throw fail(`GitHub refused: ${clip(out.errors[0].message, 300)}`, 502);

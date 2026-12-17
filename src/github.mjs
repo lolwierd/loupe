@@ -11,7 +11,7 @@ const gh = (argv, opts = {}) => {
 export const ghJson = async (argv, opts) => JSON.parse(await gh(argv, opts));
 
 let viewerP = null;
-export const viewer = () => (viewerP ||= gh(['api', 'user', '--jq', '.login']).then((s) => s.trim()).catch((e) => { viewerP = null; throw e; }));
+export const viewer = () => (viewerP ||= gh(['api', 'user', '--jq', '.login']).then((s) => s.trim()).finally(() => { viewerP = null; }));
 
 // Kept for as long as loupe runs, once read. A read that failed is asked again a minute later: kept, it would leave the
 // repository's default branch unknown until loupe restarted, and asked at once, a sync that needs it would wait on gh
@@ -176,7 +176,7 @@ export async function pendingReview(owner, repo, number) {
   // (actions.mjs). The verdict is read as pullRequest's is: your latest approval or request for changes (a comment-only
   // review after one does not hide it), none once dismissed.
   const verdict = viewerReview(pr.latestOpinionatedReviews?.nodes || [], me);
-  const about = { prId: pr.id, head: pr.headRefOid || null, base: pr.baseRefName || null, state: pr.state || null, viewerReview: verdict };
+  const about = { viewer: me, prId: pr.id, head: pr.headRefOid || null, base: pr.baseRefName || null, state: pr.state || null, viewerReview: verdict };
   if (!review) return { ...about, review: null };
 
   let page = review.comments;
