@@ -455,7 +455,7 @@ async function route(req, res, url) {
         const problem = C.modelSwitchError(conv, b.model);
         if (problem) return send(res, 400, { error: problem });
       }
-      const atts = (Array.isArray(b.attachments) ? b.attachments : []).slice(0, 12).filter((a) => a && safeRel(a.path)).map((a) => ({ path: a.path, label: String(a.label || '').slice(0, 120), text: String(a.text || '').slice(0, 20000), line: Number(a.line) || undefined, side: a.side === 'old' ? 'old' : 'new' }));
+      const atts = (Array.isArray(b.attachments) ? b.attachments : []).slice(0, 12).filter((a) => a && safeRel(a.path)).map((a) => ({ path: a.path, label: String(a.label || 'selection').slice(0, 120), text: String(a.text || '').slice(0, 20000), line: Number(a.line) || undefined, side: a.side === 'old' ? 'old' : 'new' }));
       const msg = { id: uid(), role: 'user', text: b.text.trim(), at: Date.now(), attachments: atts.length ? atts : undefined };
       conv.messages.push(msg);
       if (!conv.title && conv.kind === 'chat') conv.title = msg.text.split('\n')[0].slice(0, 80);
@@ -476,6 +476,7 @@ async function route(req, res, url) {
     }
     if (method === 'DELETE') {
       C.stop(conv.id);
+      L.cancel(conv.id);
       delete ws.review.data.convs[conv.id];
       ws.review.data.chats = ws.review.data.chats.filter((x) => x !== conv.id);
       ws.review.save(); ws.emit('chat', { deleted: conv.id });
@@ -643,6 +644,11 @@ async function serveAvatar(res, login) {
 
 function linkChat(ws, link) {
   const live = !!link.live;
+  if (live) {
+    const session = L.forRoot(ws.root).find((s) => s.sessionId === link.sessionId);
+    if (!session) throw Object.assign(new Error('that live session is not working in this checkout'), { status: 409 });
+    link = { ...link, cwd: session.cwd };
+  }
   const existing = Object.values(ws.review.data.convs).find((c) => c.linked?.sessionId === link.sessionId && !!c.linked.live === live);
   // a session registering again says it is still working here
   // (and says where it runs now: whether the fork may edit follows that folder)
@@ -689,26 +695,30 @@ function markLive(sessionId, on) {
 }
 
 // A question to a live session: it goes in as a prompt there (through the mod) and the answer comes back.
-function liveAsk(ws, conv, msg, raw) {
+async function liveAsk(ws, conv, msg, raw) {
   const answer = { id: uid(), role: 'claude', text: '', tools: [], notes: [], at: Date.now(), pending: true, model: 'live session', live: true };
+  const lines = (msg.attachments || []).map((a) => {
+    const label = a.label || 'selection';
+    return `${label[0].toUpperCase()}${label.slice(1)} of ${a.path}:\n\`\`\`\n${a.text}\n\`\`\``;
+  }).join('\n\n');
   conv.messages.push(answer);
-  ws.review.save();
-  ws.emit('message', { conv: conv.id, msg: answer, busy: true });
-  const lines = (msg.attachments || []).map((a) => `${a.label[0].toUpperCase()}${a.label.slice(1)} of ${a.path}:\n\`\`\`\n${a.text}\n\`\`\``).join('\n\n');
-  const text = raw ? `[From loupe]\n\n${raw}` : `[From loupe: I'm reviewing ${ws.meta?.pr ? `PR #${ws.meta.pr.number}` : ws.meta?.branch || 'this change'} in the browser, and your reply is copied back there.]\n\n${lines ? lines + '\n\n' : ''}${msg.text}`;
-  const t0 = Date.now();
-  if (conv.linked.offline) { answer.pending = false; answer.error = 'That session is not live any more: run /loupe live in it again, or start a fork from the chat menu.'; ws.review.save(); ws.emit('message', { conv: conv.id, msg: answer, busy: false }); return; }
-  L.send(conv.linked.sessionId, text).then((a) => {
-    answer.text = String(a.text || '(no text in the answer)');
-    answer.foot = `${((a.durationMs || Date.now() - t0) / 1000).toFixed(1)} s · in the live session`;
-  }, (e) => { answer.error = e.message; }).finally(() => {
-    answer.pending = false;
+  try {
     ws.review.save();
-    ws.emit('message', { conv: conv.id, msg: answer, busy: false });
-  });
+    ws.emit('message', { conv: conv.id, msg: answer, busy: true });
+    if (!L.forRoot(ws.root).some((s) => s.sessionId === conv.linked.sessionId)) throw new Error('That session is no longer live in this checkout.');
+    const text = raw ? `[From loupe]\n\n${raw}` : `[From loupe: I'm reviewing ${ws.meta?.pr ? `PR #${ws.meta.pr.number}` : ws.meta?.branch || 'this change'} in the browser, and your reply is copied back there.]\n\n${lines ? lines + '\n\n' : ''}${msg.text}`;
+    const a = await L.send(conv.linked.sessionId, text, conv.id);
+    answer.text = String(a.text || '(no text in the answer)');
+    answer.foot = `${((a.durationMs || Date.now() - answer.at) / 1000).toFixed(1)} s · in the live session`;
+  } catch (e) { answer.error = e.message; }
+  finally {
+    answer.pending = false;
+    if (ws.review.data.convs[conv.id] === conv) {
+      ws.review.save();
+      ws.emit('message', { conv: conv.id, msg: answer, busy: false });
+    }
+  }
 }
-
-
 
 // what loupe is in the middle of, which a restart would cut off (an update waits for it, as promote.sh does)
 function busyNow() {
